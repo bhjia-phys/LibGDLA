@@ -5,6 +5,7 @@
 #include "contractions/periodic_chi0.hpp"
 #include "contractions/periodic_loop3.hpp"
 #include "contractions/periodic_exx.hpp"
+#include "contractions/periodic_exx_plan.hpp"
 #include "contractions/periodic_hartree.hpp"
 #include "contractions/periodic_lr.hpp"
 

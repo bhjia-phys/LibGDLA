@@ -8,16 +8,35 @@ namespace {
 
 // All views index the same raw [v,s,j] tensor. The two closures consume
 // [j,v,s] and [s,v,j] respectively. Move whole scalars without arithmetic.
-template<class Word>
+template<class Word, bool both = false>
 __global__ void reorder(Word* out,const Word* in,unsigned v,unsigned s,unsigned j,
                         int before,int after) {
     const unsigned t=blockIdx.x*blockDim.x+threadIdx.x;
     if (t>=v*s*j) return;
     const unsigned l=t%j,x=(t/j)%s,h=t/(j*s);
     const unsigned a=(l*v+h)*s+x,b=(x*v+h)*j+l;
-    out[after==1 ? a : after==2 ? b : t]=in[before==1 ? a : before==2 ? b : t];
+    if constexpr (both) {
+        out[b]=in[t];
+        out[std::size_t(v)*s*j+a]=in[t];
+    } else {
+        out[after==1 ? a : after==2 ? b : t]=in[before==1 ? a : before==2 ? b : t];
+    }
 }
 } // namespace
+
+// The two exchange attachments share the same [v,s,j] source.
+void pack_exx_coeff(void* stream, double* out, const double* in, int v, int s, int j) {
+#if defined(__HIPCC__)
+    auto queue=static_cast<hipStream_t>(stream);
+#else
+    auto queue=static_cast<cudaStream_t>(stream);
+#endif
+    const unsigned n=unsigned(v)*s*j;
+    reorder<double,true><<<(n+255)/256,256,0,queue>>>(out,in,v,s,j,0,0);
+    const auto status=GPU_RUNTIME(GetLastError)();
+    if (status!=gpu::success)
+        throw std::runtime_error(GPU_RUNTIME(GetErrorString)(status));
+}
 
 void permute_gw_coeff(void* stream,void* scratch,void* block,int bytes,
                       int v,int s,int j,int before,int after) {
