@@ -1,3 +1,4 @@
+#include <gdla/contractions/indexed_exx_plan.hpp>
 #include <gdla/contractions/periodic_exx_plan.hpp>
 #include <gdla/contractions/periodic_exx.hpp>
 #include <gdla/gdla.hpp>
@@ -59,7 +60,83 @@ void compare(const Map& a, const Map& b) {
     }
 }
 
+using Indexed = gdla::contractions::IndexedEXXPlan;
+
+// The oracle uses full AO and auxiliary dimensions and the old dense solver.
+Map expand(const Indexed::Blocks& blocks, bool coeff) {
+    Map out;
+    for (const auto& [k,b] : blocks) {
+        using namespace gdla::contractions::periodic_detail;
+        auto dims = shape(coeff ? C : W,k,ao,aux);
+        Tensor t(dims);
+        std::fill_n(t.ptr(),count(dims),0.);
+        std::size_t z = 0;
+        for (int i : b.axes[0]) for (int j : b.axes[1]) {
+            if (coeff) for (int l : b.axes[2])
+                t.ptr()[(i*dims[1]+j)*dims[2]+l] = b.values.ptr()[z++];
+            else t.ptr()[i*dims[1]+j] = b.values.ptr()[z++];
+        }
+        out[k[0]][{k[1],cell(k)}] = std::move(t);
+    }
+    return out;
+}
+
+void indexed(gdla::Grid grid) {
+    Indexed::Blocks c,v;
+    c[{2,2,0,0,0}] = {{{0,2},{0,1},{1}},block({2,2,1},.4)};
+    c[{2,7,1,1,0}] = {{{0},{1},{0}},block({1,1,1},.6)}; // disjoint from V
+    c[{7,2,0,0,0}] = {{{0,1},{0},{0,1}},block({2,1,2},.25)};
+    auto g = block({2,2},.13);
+    g.ptr()[2] = g.ptr()[1];
+    v[{2,2,2,0,0}] = {{{1,2},{1,2}},g};
+    v[{2,7,1,-1,0}] = {{{1,2},{1}},block({2,1},.27)};
+    v[{7,2,-1,1,0}] = {{{1},{1,2}},block({1,2},.27)};
+    auto d = symmetric(ao);
+    Indexed plan(grid,ao,aux,period,c,v,{512});
+    Plan dense(grid,ao,aux,period,expand(c,true),expand(v,false),{4096,true});
+    auto check_exact = [&](const Map& density) {
+        auto expected = dense.apply(density);
+        auto actual = plan.apply(density);
+        compare(actual,expected);
+        compare(expected,actual);
+        check(plan.stats().max_omitted_bound == 0);
+        check(plan.stats().candidates == plan.stats().products);
+        return expected;
+    };
+    auto expected = check_exact(d);
+    check(plan.stats().products > 0 && plan.stats().tiles_built > 0);
+    check(plan.stats().cv_bytes < dense.stats().cv_bytes);
+    const double budget = 10;
+    auto dropped = plan.apply(d,budget);
+    auto stats = plan.stats();
+    check(stats.tiles_built == 0 && stats.products == 0 && stats.max_omitted_bound > 0);
+    check(stats.max_omitted_bound <= budget);
+    for (const auto& [i,row] : expected) for (const auto& [jr,t] : row)
+        for (std::size_t u = 0; u < t.data->size(); ++u)
+            check(std::abs(t.ptr()[u]) <= stats.max_omitted_bound+1e-13);
+    compare(dropped,{});
+    auto changed = symmetric(ao);
+    changed[2].erase({2,{2,0,0}});
+    check_exact(changed);
+    check(plan.apply({}).empty() && plan.stats().candidates == 0);
+    check_exact(d);
+    expect<std::length_error>([&]{ Indexed bad(grid,ao,aux,period,c,v,{1}); });
+    expect<std::invalid_argument>([&]{ plan.apply(d,-1); });
+    auto invalid = c;
+    invalid.begin()->second.axes[0] = {0,0};
+    expect<std::invalid_argument>([&]{ Indexed bad(grid,ao,aux,period,invalid,v,{512}); });
+    invalid = c;
+    invalid[{2,2,4,0,0}] = c.at({2,2,0,0,0});
+    expect<std::invalid_argument>([&]{ Indexed bad(grid,ao,aux,period,invalid,v,{512}); });
+    auto asym = symmetric(ao);
+    asym[7].clear();
+    expect<std::invalid_argument>([&]{ plan.apply(asym); });
+    v.erase({7,2,-1,1,0});
+    expect<std::invalid_argument>([&]{ Indexed bad(grid,ao,aux,period,c,v,{512}); });
+}
+
 void run(gdla::Grid grid) {
+    indexed(grid);
     Map c;
     c[2][{2,{0,0,0}}] = block({3,2,2}, .31);
     c[2][{7,{1,1,0}}] = block({3,2,1}, .17);

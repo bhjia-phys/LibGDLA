@@ -1,4 +1,5 @@
 #include "detail/atom_pair_gpu_api.hpp"
+#include "detail/exx_slice.hpp"
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -69,3 +70,34 @@ void permute_gw_coeff(void* stream,void* scratch,void* block,int bytes,
 }
 
 } // namespace gdla::contractions::periodic_detail
+
+
+namespace gdla::contractions::exx_detail {
+namespace {
+template<bool scatter>
+__global__ void copy_selection(double* dst, const double* src, Slice s) {
+    const unsigned t = blockIdx.x*blockDim.x + threadIdx.x;
+    if (t >= unsigned(s.batches*s.rows*s.cols)) return;
+    const unsigned col = t%s.cols, row = (t/s.cols)%s.rows, batch = (t/s.cols)/s.rows;
+    const unsigned index = (batch*s.source_rows + (s.r ? s.r[row] : row))*s.source_cols
+                         + (s.c ? s.c[col] : col);
+    // Both axes are injective and successive scatters use the same stream.
+    if constexpr (scatter) dst[index] += src[t];
+    else dst[t] = src[index];
+}
+} // namespace
+
+void device_slice(void* stream, double* dst, const double* src, Slice s, bool scatter) {
+#if defined(__HIPCC__)
+    auto queue = static_cast<hipStream_t>(stream);
+#else
+    auto queue = static_cast<cudaStream_t>(stream);
+#endif
+    const auto blocks = (unsigned(s.size())+255)/256;
+    if (scatter) copy_selection<true><<<blocks,256,0,queue>>>(dst,src,s);
+    else copy_selection<false><<<blocks,256,0,queue>>>(dst,src,s);
+    const auto status = GPU_RUNTIME(GetLastError)();
+    if (status != gpu::success)
+        throw std::runtime_error(GPU_RUNTIME(GetErrorString)(status));
+}
+} // namespace gdla::contractions::exx_detail

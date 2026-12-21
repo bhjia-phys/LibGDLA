@@ -358,6 +358,47 @@ does not screen small products. Self-inverse terms are counted once.
 Leave the reduction disabled for nonsymmetric input. Use `PeriodicEXX<T>`
 for distributed grids, complex inputs, density differences and derivatives.
 
+### Streaming exchange from compressed tensors
+
+[IndexedEXXPlan](include/gdla/contractions/indexed_exx_plan.hpp) uses one
+real FP64 rank and requires transpose closure of V and D. It accepts C and
+V directly on subsets of the atom-local basis functions. For each block
+give a strictly increasing list of zero-based indices for every tensor
+axis, with the values stored on their Cartesian product. Omit empty blocks.
+Use one C or V per folded key. Inverse V partners must also have transposed
+index lists. The plan intersects the auxiliary lists, gathers the active D
+submatrices, and accumulates into full AO blocks. D and the returned K
+use the same maps and sign convention as PeriodicEXXPlan.
+
+```cpp
+using Indexed = gdla::contractions::IndexedEXXPlan;
+Indexed::Blocks coefficients, interactions;
+// Example support for a C tensor of shape {2, 3, 1}.
+coefficients[{i, k, 0, 0, 0}] = {{{0, 3}, {0, 2, 4}, {1}}, values};
+// Supply the remaining blocks and both orientations of the interaction.
+Indexed p(context.grid(), ao, aux, period, coefficients, interactions,
+          {64u * 1024 * 1024, 1e-13});
+auto exact = p.apply(D);
+auto screened = p.apply(D, 1e-7);
+auto info = p.stats();
+```
+
+One streamed CV tile in two orientations must fit the specified byte
+limit. Additional storage includes C, packed C, V, indices, active D and
+K, and GEMM scratch. The plan borrows a fixed grid and snapshots C and V.
+Use the original plan for nonsymmetric data or a persistent CV cache.
+
+The optional second argument to apply is a nonnegative absolute omission
+budget per real-space output element. Each call divides it among the
+directed contributions to each output block. For each endpoint, bound
+its C slice with the largest Frobenius norm at a fixed open AO. Multiply
+both slice bounds by the Frobenius norms of V and D, using the larger
+of each inverse pair. Skip only products within their share. The reported
+max_omitted_bound covers this screening in exact arithmetic, excluding
+input compression, symmetry tolerance, roundoff and subsequent transforms.
+When summing partial results, split the budget across plans and sum
+their reported bounds. The default zero budget disables screening.
+
 ### Exchange derivatives, Hartree and linear response
 
 These interfaces keep LibRI tensor storage. Their production algorithms live
