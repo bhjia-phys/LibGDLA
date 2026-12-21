@@ -310,6 +310,95 @@ gw.export_Sigmas(Sigma_matrix, cell);    // extract a specific real-space Cell
 
 Real `Structure::Hermitian` (`Uplo::Upper` / `Uplo::Lower`) inputs are supported on `Tiled` formats; complex GPU matrix imports require `Structure::General`. See [the matrix-bridge test](tests/periodic_matrix_bridge.cpp).
 
+### Repeated real periodic exchange on one rank
+
+When C and V are fixed over multiple density updates, a
+[PeriodicEXXPlan](include/gdla/contractions/periodic_exx_plan.hpp) can
+reuse V times the right C across left neighbors and across calls. It
+accepts the real FP64 native tensor maps used by `PeriodicEXX<double>`.
+Choose a one-rank CPU or GPU grid. Keep the context alive and its grid
+and stream fixed until the plan is destroyed.
+
+```cpp
+#include <gdla/gdla.hpp>
+#include <gdla/contractions/periodic_exx_plan.hpp>
+
+using Plan = gdla::contractions::PeriodicEXXPlan;
+// After MPI initialization, with one rank and one visible device.
+auto context = gdla::init(MPI_COMM_WORLD, gdla::Backend::GPU, 1, 1, 'R',
+                          gdla::Communication::MPI);
+Plan::Options options{64u * 1024 * 1024};
+options.transpose_symmetry = true;   // requires symmetric V and densities
+Plan plan(context.grid(), ao, aux, period, C, V, options);
+auto K1 = plan.apply(D1);
+auto K2 = plan.apply(D2);
+auto stats = plan.stats();
+```
+
+C has axes (auxiliary, anchor AO, neighbor AO). V and D are matrices of
+auxiliary and AO indices, respectively. Translations are folded modulo
+the positive three-component period and aliases are added. Missing D
+blocks are zero and the support may change. Each call returns a fresh
+host map of raw K. The caller applies spin and exchange factors. Rebuild
+the plan when C, V, the basis or the period changes.
+
+The byte budget covers both orientations of retained CV tiles and one
+shared slot for streamed tiles when needed. It must fit the largest tile.
+It excludes C, V, their input buffers, the two left orientations, D, K
+and GEMM scratch. The plan reports actual CV bytes, retained and total
+tile counts, and the last update's product count and GEMM FLOPs. It
+enumerates products on demand without storing a Cartesian product list.
+
+The optional transpose reduction checks V at construction and each D at
+application against the transpose at the inverse translation. Missing
+partners or errors exceeding the absolute `symmetry_tolerance` throw. The
+default tolerance is zero. With a positive tolerance, results can differ
+from the full contraction of imperfectly symmetric inputs. This tolerance
+does not screen small products. Self-inverse terms are counted once.
+Leave the reduction disabled for nonsymmetric input. Use `PeriodicEXX<T>`
+for distributed grids, complex inputs, density differences and derivatives.
+
+### Streaming exchange from compressed tensors
+
+[IndexedEXXPlan](include/gdla/contractions/indexed_exx_plan.hpp) uses one
+real FP64 rank and requires transpose closure of V and D. It accepts C and
+V directly on subsets of the atom-local basis functions. For each block
+give a strictly increasing list of zero-based indices for every tensor
+axis, with the values stored on their Cartesian product. Omit empty blocks.
+Use one C or V per folded key. Inverse V partners must also have transposed
+index lists. The plan intersects the auxiliary lists, gathers the active D
+submatrices, and accumulates into full AO blocks. D and the returned K
+use the same maps and sign convention as PeriodicEXXPlan.
+
+```cpp
+using Indexed = gdla::contractions::IndexedEXXPlan;
+Indexed::Blocks coefficients, interactions;
+// Example support for a C tensor of shape {2, 3, 1}.
+coefficients[{i, k, 0, 0, 0}] = {{{0, 3}, {0, 2, 4}, {1}}, values};
+// Supply the remaining blocks and both orientations of the interaction.
+Indexed p(context.grid(), ao, aux, period, coefficients, interactions,
+          {64u * 1024 * 1024, 1e-13});
+auto exact = p.apply(D);
+auto screened = p.apply(D, 1e-7);
+auto info = p.stats();
+```
+
+One streamed CV tile in two orientations must fit the specified byte
+limit. Additional storage includes C, packed C, V, indices, active D and
+K, and GEMM scratch. The plan borrows a fixed grid and snapshots C and V.
+Use the original plan for nonsymmetric data or a persistent CV cache.
+
+The optional second argument to apply is a nonnegative absolute omission
+budget per real-space output element. Each call divides it among the
+directed contributions to each output block. For each endpoint, bound
+its C slice with the largest Frobenius norm at a fixed open AO. Multiply
+both slice bounds by the Frobenius norms of V and D, using the larger
+of each inverse pair. Skip only products within their share. The reported
+max_omitted_bound covers this screening in exact arithmetic, excluding
+input compression, symmetry tolerance, roundoff and subsequent transforms.
+When summing partial results, split the budget across plans and sum
+their reported bounds. The default zero budget disables screening.
+
 ### Exchange derivatives, Hartree and linear response
 
 These interfaces keep LibRI tensor storage. Their production algorithms live
