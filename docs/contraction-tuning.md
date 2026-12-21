@@ -346,6 +346,16 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   constructor argument, e.g. `PeriodicGW<double> gw(ao, aux, 64)`.
   Compare memory and time with the default. Avoid oversubscribing cores
   when several output blocks already run in parallel.
+  For multi-rank CPU PeriodicGW, `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB`
+  controls the per-rank budget for immutable remote operands retained
+  between panels in a stage. The default is 512 MiB. Set it to 0 for a
+  comparison with temporary receives only. The setting must match across
+  ranks at `set_parallel`. Each sender gets an equal share. The receiver
+  charges both signs together for time-dependent blocks and at least
+  4 KiB per entry. Unused space is allocated on demand. The budget excludes
+  metadata, temporary receives, BLAS scratch and shared W·X products
+  (up to 32 MiB of packed data per rank for Close21 or Close12).
+  Measure peak memory as well as wall time when changing ranks per node.
 - **GPU** starts at 256 terms and can grow to 1,024 based on a 64 MiB
   estimate for temporary and partial products. This estimate excludes
   other allocations. An explicit positive panel size replaces automatic

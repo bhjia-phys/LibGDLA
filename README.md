@@ -246,10 +246,18 @@ enough outputs for the team as when taking one term at a time. All ranks
 exchange the choices before sending data. Close21 and Close12
 keep walk order to reuse packed W·X products.
 
-Each CPU stage reuses receive storage by element count. On each rank
-the live receive payload, including idle buffers, is bounded by twice the
-largest batch receive payload seen in that stage. Only idle buffers can
-be evicted. Reusing storage still requires receiving the current data.
+CPU PeriodicGW keeps remote inputs across panels within one stage.
+The default payload budget is 512 MiB per rank, divided equally among
+remote senders. Set `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` to the same
+nonnegative integer on every rank before `set_parallel`. Zero disables
+retention. Blocks that do not fit use the temporary receive pool, which
+holds at most twice the largest temporary receive payload of that stage,
+including idle buffers. All retained inputs expire at the stage boundary.
+
+In parallel Close21 and Close12 panels, workers can share a packed W·X
+product across output blocks. Positive and negative times have separate
+products. If their combined panel payload exceeds 32 MiB, workers fall
+back to local scratch. This limit is independent of the receive budget.
 
 Accumulation order is independent of panel size. Bitwise equality also
 requires reproducible GEMMs across BLAS thread counts and OpenMP
