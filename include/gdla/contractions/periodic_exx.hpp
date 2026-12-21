@@ -132,6 +132,7 @@ private:
             add(h, {p11, p21}, -1, "", tag, "");
             add(h, {p12, p22},  1, "", tag, "");
             inner(h, outer, &result[i], 1);
+            release_derivative_halos(tag);
             if (save) saved[i][1].swap(h);
         }
         force.swap(result);
@@ -153,6 +154,7 @@ public:
             add(h, {p11, p21}, 1, "", "", tag);
             add(h, {p11, p21}, 1, "", tag, "");
             result(i, j) = inner(h, raw_);
+            release_derivative_halos(tag);
             if (save) saved[i][j].swap(h);
         }
         stress = std::move(result);
@@ -227,6 +229,14 @@ private:
         v.agree();
         return result;
     }
+    // No later component uses this derivative. Keep the source tensors for
+    // the next spin, as well as the ordinary C, V and D halos. Both coefficient
+    // roles refer to the same set_AB allocation.
+    void release_derivative_halos(const std::string& tag) {
+        loop_.release_halo(Link::a, tag);
+        loop_.release_halo(Link::a0b0, tag);
+    }
+
     static std::string component(int i, int j = -1) {
         return std::to_string(j < 0 ? i : 3 + i * 3 + j);
     }

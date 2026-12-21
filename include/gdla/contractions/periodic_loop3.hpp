@@ -305,6 +305,19 @@ public:
         auto shared = make_input(Link::a, values, threshold);
         commit_fields({Link::a, Link::b}, name, std::move(shared));
     }
+    // Discard only the remote copies. Aliased roles share one arena.
+    // A subsequent execution exchanges it again even if the plan is reused.
+    void release_halo(Link role, std::string_view name) {
+#if DDLA_HAS_GPU
+        const auto it = fields_.find(RoleKeyView{role, name});
+        if (it != fields_.end() && it->second && it->second->device)
+            invalidate_arena(it->second->device.get());
+#else
+        (void)role;
+        (void)name;
+#endif
+    }
+
     void free_tensor(Link role, const std::string& name = "") { erase_field(RoleKeyView{role, name}); }
     void free_tensors(std::initializer_list<Link> roles, const std::string& name = "") {
         for (Link r : roles) erase_field(RoleKeyView{r, name});
