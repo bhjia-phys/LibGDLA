@@ -772,6 +772,36 @@ void row_placement() {
     std::set<Key> tiny{*keys.begin()};
     if (place_gw_rows(tiny, 4, uniform)!=place_3d(tiny, 4, uniform))
         throw std::runtime_error("Expected fallback for a short row");
+
+    // The three irreducible rows need 11,10,11 ranks. Giving the shorter
+    // middle row a spare rank would force only Sigma back to 3D.
+    std::set<Key> mask, full;
+    for (int a : {3, 7, 15}) for (int j = 0; j < 1080; ++j) {
+        Key k{a, 3, j, 0, 0};
+        full.insert(k);
+        if (j < (a == 7 ? 320 : 630)) mask.insert(k);
+    }
+    const auto groups = gw_sector_groups(mask, 32, uniform);
+    if (groups != GwRowGroups{{3,11},{7,10},{15,11}} ||
+        place_gw_rows(mask,32,uniform) != place_3d(mask,32,uniform))
+        throw std::runtime_error("Unexpected sector remainder");
+    for (const auto* field : {&mask, &full}) {
+        const auto placed = place_periodic(*field,32,Placement::GwRows,uniform,groups);
+        std::array<int,32> loads{};
+        for (const auto& [k,r] : placed) {
+            if (k[0] != (r < 11 ? 3 : r < 21 ? 7 : 15))
+                throw std::runtime_error("Sector and intermediate rows separated");
+            ++loads.at(r);
+        }
+        if (placed.size() != field->size() ||
+            32 * *std::max_element(loads.begin(),loads.end()) > 1.25 * field->size())
+            throw std::runtime_error("Sector groups exceeded the owned block budget");
+    }
+    if (!gw_sector_groups(full,32,uniform).empty() || !gw_sector_groups(mask,30,uniform).empty() ||
+        !gw_sector_groups(mask,32,skew).empty() ||
+        place_gw_rows(full,32,skew,false,groups) != place_3d(full,32,skew) ||
+        place_gw_rows(keys,32,uniform,false,groups) != place_gw_rows(keys,32,uniform))
+        throw std::runtime_error("Unexpected sector fallback or changed unrelated support");
 }
 
 void close22_schedule() {

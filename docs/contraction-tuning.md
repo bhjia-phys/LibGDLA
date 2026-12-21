@@ -748,7 +748,14 @@ rank owns all 64 cells for the first partner and 16 for the next partner.
 Active symmetry sectors use the 3D distribution by default. An explicit
 `LIBGDLA_PERIODIC_GW_LAYOUT=row` on compact GPU GW also requests rows
 for sector-restricted outputs. The sector mask still selects the same
-global keys. The row policy reports the request even if an individual
+global keys. If the average owned bytes per rank in any output row
+already exceed the 1.25 limit with the usual groups, the planner tries
+giving the leftover ranks to the largest rows by bytes, breaking ties by
+atom index. It uses the entire sector mask before screening. Intermediates
+with the same first atoms try those groups as well. Short rows and
+excessive per-rank loads revert to the usual planner. This keeps both
+left closures near their X rows when possible.
+The row policy reports the request even if an individual
 stage falls back to 3D. Outside the
 memory-aware automatic selection above, each stage falls back to 3D
 if rows outnumber ranks, a row has fewer keys than its group has ranks,
