@@ -1359,11 +1359,16 @@ private:
             auto output_bytes = [&](const Key& k) {
                 return sizeof(T) * std::size_t(count(out_shape(k)));
             };
+            GwRowGroups sector_groups;
 #if DDLA_HAS_GPU
             bool common_rows = false;
             // Explicit sector rows use the ordinary per-stage skew and size
             // guards. Automatic planning still assumes complete output rows.
-            if (compact_gw_ && gw_layout_ == GwLayout::Row) policy = Placement::GwRows;
+            if (compact_gw_ && gw_layout_ == GwLayout::Row) {
+                policy = Placement::GwRows;
+                if (sectors_.active() && (!accumulate_into_result || existing_owner.empty()))
+                    sector_groups = gw_sector_groups(sectors_.placement_keys(outputs), ranks_, output_bytes);
+            }
             if (compact_gw_ && !sectors_.active()) {
                 if (gw_layout_ == GwLayout::Auto && !accumulate_into_result) {
                     out_owner = place_3d(outputs, ranks_, output_bytes);
@@ -1398,7 +1403,7 @@ private:
                         if (used == 0) needed.push_back(k);
                     spec.dir = place_periodic(needed, ranks_, policy, [&](const Key& k) {
                         return sizeof(T) * std::size_t(count(spec.shape_fn(k)));
-                    });
+                    }, sector_groups);
                 }
                 if (spec.stage == Stage::Pair11) {
                     visit_loop3(Stage::Pair11, spec.c_in->store.owner, empty, spec.m_in->store.owner,
@@ -1412,7 +1417,8 @@ private:
             }
             if (out_owner.empty() && (!accumulate_into_result || existing_owner.empty())) {
                 // Place all irreducible keys first so screened spin channels agree on owners.
-                out_owner = place_periodic(sectors_.placement_keys(outputs), ranks_, policy, output_bytes);
+                out_owner = place_periodic(sectors_.placement_keys(outputs), ranks_, policy, output_bytes,
+                                           sector_groups);
                 if (out_owner.size() != outputs.size()) {
                     for (auto it = out_owner.begin(); it != out_owner.end();) {
                         if (!outputs.count(it->first)) it = out_owner.erase(it);
