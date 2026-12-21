@@ -1668,6 +1668,8 @@ private:
             std::size_t batches = 0;
             std::vector<int> chunks;
             int local_chunk = 1;
+            StageTransfers transfers;
+            std::array<std::map<StageTransfers::Ref, Tile>, 2> retained;
             verdict.run([&] {
                 streams.resize(static_cast<std::size_t>(ranks_));
                 auto it = target.owner.end();
@@ -1697,6 +1699,7 @@ private:
                 for (const auto& s : streams)
                     widest += batches ? (s.size() + batches - 1) / batches : 0;
                 batch.reserve(widest);
+                if (cache_gw_host_ && batches > 1) transfers.init(ranks_, gw_cache_words_);
                 if (batches) {
                     splits.reserve(streams.size());
                     for (const auto& s : streams) splits.emplace_back(s.size(), batches);
@@ -1726,7 +1729,7 @@ private:
                     batch.insert(batch.end(), first + from, first + to);
                 }
                 run_batch_cpu(stg, nop, batch, ops, op_shapes, target, target_shape,
-                              other_input, other_target, pool, verdict);
+                              other_input, other_target, pool, transfers, retained, verdict);
                 batch.clear();
             }
         };
@@ -1869,9 +1872,11 @@ private:
                        Store& result, const TargetShape& out_shape,
                        const Local* other_input, Local* other_target,
                        periodic_detail::ReceivePool<T>& pool,
+                       periodic_detail::StageTransfers& transfers,
+                       std::array<std::map<periodic_detail::StageTransfers::Ref, Tile>, 2>& retained,
                        periodic_detail::Verdict& verdict) const {
         using namespace periodic_detail;
-        using Ref = std::pair<int, Key>;
+        using Ref = StageTransfers::Ref;
         std::map<Ref, std::set<int>> targets;
         // Only G (CG, Pair11) or its intermediate (closure) varies with tau.
         const int varying = stage == Stage::Pair11 ? 2 :
@@ -1888,26 +1893,38 @@ private:
                 for (int i = 0; i < nop; ++i) {
                     Ref ref{i, t.input[i]};
                     const int source = ops[i]->owner.at(ref.second);
-                    if (source != target && (source == rank_ || target == rank_))
+                    if (source != target && (source == rank_ || target == rank_) &&
+                        !transfers.has(source, target, rank_, ref))
                         targets[ref].insert(target);
                 }
             }
             std::size_t messages = 0;
             for (const auto& [ref, destinations] : targets) {
-                if (rank_ == ops[ref.first]->owner.at(ref.second)) {
-                    messages += destinations.size() * copies(ref.first);
-                } else if (destinations.count(rank_)) {
-                    const auto tile_shape = op_shapes[ref.first](ref.second);
-                    const auto n = static_cast<std::size_t>(count(tile_shape));
-                    // MPI overwrites the entire tile, including on a shape change.
-                    for (int i = 0; i < copies(ref.first); ++i)
-                        received[i].try_emplace(ref, Tile(tile_shape, pool.acquire(n)));
-                    messages += copies(ref.first);
+                const int from = ops[ref.first]->owner.at(ref.second);
+                const int signs = copies(ref.first);
+                messages += destinations.size() * signs;
+                if (from == rank_ && transfers.outgoing.empty()) continue;
+                const auto dims = op_shapes[ref.first](ref.second);
+                const auto n = std::size_t(count(dims));
+                // Charge at least 4 KiB per reference to bound the bookkeeping for tiny tiles.
+                const auto cost = std::max(n * signs, std::size_t(4096) / sizeof(T));
+                if (from == rank_) {
+                    for (int to : destinations) transfers.outgoing[to].admit(ref, cost);
+                } else {
+                    const bool keep = !transfers.incoming.empty() && transfers.incoming[from].admit(ref, cost);
+                    for (int i = 0; i < signs; ++i) {
+                        if (keep) retained[i].try_emplace(ref, dims);
+                        else received[i].try_emplace(ref, Tile(dims, pool.acquire(n)));
+                    }
                 }
             }
             requests.reserve(messages);
         });
         verdict.agree();
+        auto remote = [&](int sign, const Ref& ref) -> Tile& {
+            const auto it = received[sign].find(ref);
+            return it == received[sign].end() ? retained[sign].at(ref) : it->second;
+        };
         // MPI preserves message order for each peer pair on this solver's private communicator.
         for (const auto& [ref, destinations] : targets) {
             const auto [idx, k] = ref;
@@ -1919,7 +1936,7 @@ private:
                     for (int to : destinations)
                         MPI_Isend(tile.ptr(), n, datatype<T>(), to, 3, comm_->value, &requests.emplace_back());
                 } else if (destinations.count(rank_)) {
-                    Tile& tile = received[i].at(ref);
+                    Tile& tile = remote(i, ref);
                     MPI_Irecv(tile.ptr(), count(tile.shape), datatype<T>(), from, 3, comm_->value,
                               &requests.emplace_back());
                 }
@@ -1934,7 +1951,7 @@ private:
         verdict.run([&] {
             auto get = [&](int idx, const Key& k, bool other = false) -> const Tile& {
                 const bool second = other && idx == varying;
-                if (ops[idx]->owner.at(k) != rank_) return received[second].at({idx, k});
+                if (ops[idx]->owner.at(k) != rank_) return remote(second, {idx, k});
                 return second ? other_input->at(k) : ops[idx]->local.at(k);
             };
             std::map<Key, std::vector<const Term*>> groups;
@@ -1955,6 +1972,9 @@ private:
 #else
             const bool split = false;
 #endif
+            const bool reverse = stage == Stage::Close12;
+            const auto wx = shared_wx_panel<T>(stage, tasks, get, other_input ? 2 : 1,
+                                               cache_gw_host_ && split && tasks.size() > 1);
             std::exception_ptr worker_error;
             #pragma omp parallel if(split)
             {
@@ -1965,7 +1985,11 @@ private:
                         auto& [target, second, terms] = tasks[ti];
                         for (const Term* t : terms) {
                             const Tile* third = nop == 3 ? &get(2, t->input[2]) : nullptr;
-                            if (second && stage == Stage::Pair11) {
+                            if (!wx.empty()) {
+                                const auto& packed = wx.at(t->input[1]);
+                                close_wx(reverse, packed[0], *third, *target);
+                                if (second) close_wx(reverse, packed[1], *third, *second);
+                            } else if (second && stage == Stage::Pair11) {
                                 // Reuse C*W and its reorder for both G tiles.
                                 product(scratch, periodic_detail::Stage::Pair11, t->input[1],
                                         get(0, t->input[0]), get(1, t->input[1]), third, *target,
@@ -2532,6 +2556,7 @@ private:
     std::unique_ptr<GwHostPlan> gw_host_plan_;
     bool retain_screened_ = false;
     bool cache_gw_host_ = false, gw_model_pair_ = false;
+    std::size_t gw_cache_words_ = 0;
     std::optional<periodic_detail::GwCostWeights> gw_weights_;
     std::optional<periodic_detail::GwCost> gw_cost_;
     std::size_t restored_x_ = 0;

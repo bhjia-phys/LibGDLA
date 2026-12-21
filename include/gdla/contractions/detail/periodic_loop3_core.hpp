@@ -203,6 +203,35 @@ public:
     std::size_t live_elements() const { return live_; }
 };
 
+// One stage has immutable operands. Both ends of each directed link see
+// the same sorted references, so they can admit exactly the same tiles
+// without another handshake. Keep both signs or neither. Never evict a
+// retained tile until the stage ends, even when a later panel is sparse.
+struct StageTransfers {
+    using Ref = std::pair<int, Key>;
+    struct LinkState {
+        std::size_t remaining;
+        std::set<Ref> retained;
+        bool admit(const Ref& ref, std::size_t words) {
+            if (words > remaining) return false;
+            retained.insert(ref);
+            remaining -= words;
+            return true;
+        }
+    };
+    std::vector<LinkState> incoming, outgoing;
+    void init(int ranks, std::size_t words) {
+        if (ranks < 2 || words == 0) return;
+        const LinkState empty{words / std::size_t(ranks - 1), {}};
+        incoming.assign(ranks, empty);
+        outgoing.assign(ranks, empty);
+    }
+    bool has(int from, int to, int rank, const Ref& ref) const {
+        return !incoming.empty() &&
+               (from == rank ? outgoing[to] : incoming[from]).retained.count(ref);
+    }
+};
+
 using Pattern = RI::Label::ab_ab;
 using Link = RI::Label::ab;
 using Dims3 = std::array<Basis, 3>;
@@ -304,6 +333,57 @@ enum class Loop3Stage {
     Close11,
     CloseCrossed
 };
+
+// As on the resident GPU path, each W key determines X in Close21/12.
+// Build a read-only panel before distributing outputs across workers.
+// Close22 has no such invariant. Keep the worker-local path when there
+// is no reuse or the combined signed payload would exceed 32 MiB.
+template<class T, class Tasks, class Get>
+auto shared_wx_panel(Loop3Stage stage, const Tasks& tasks, const Get& get, int signs, bool enabled) {
+    using Tile = RI::Tensor<T>;
+    std::map<Key, std::array<std::vector<T>, 2>> wx;
+    const bool reverse = stage == Loop3Stage::Close12;
+    if (!enabled || (stage != Loop3Stage::Close21 && !reverse)) return wx;
+    struct Job { const Tile* x; const Tile* w; std::vector<T>* packed; };
+    std::vector<Job> jobs;
+    std::size_t available = (32u << 20) / sizeof(T) / signs;
+    std::size_t terms = 0;
+    for (const auto& task : tasks) {
+        for (auto t : task.terms) {
+            ++terms;
+            const auto& key = t->input[1];
+            auto [it, fresh] = wx.try_emplace(key);
+            if (!fresh) continue;
+            const auto& x = get(0, t->input[0]);
+            const auto& w = get(1, key);
+            const auto words = x.shape[1] * x.shape[2] * w.shape[reverse ? 0 : 1];
+            if (words > available) return decltype(wx){};
+            available -= words;
+            for (int i = 0; i < signs; ++i)
+                jobs.push_back({&get(0, t->input[0], i != 0), &w, &it->second[i]});
+        }
+    }
+    if (wx.size() == terms) return decltype(wx){};
+    std::exception_ptr error;
+    #pragma omp parallel
+    {
+        std::vector<T> tmp;
+        #pragma omp for schedule(dynamic)
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            try {
+                const auto& job = jobs[i];
+                pack_wx(reverse, *job.x, *job.w, tmp, *job.packed);
+            } catch (...) {
+                #pragma omp critical(gdla_periodic_loop3_cpu_failure)
+                {
+                    if (!error) error = std::current_exception();
+                }
+            }
+        }
+    }
+    if (error) std::rethrow_exception(error);
+    return wx;
+}
 
 // Generalized sparse join supporting distinct left (A) and right (B) 3-index tensors
 // and all 5 canonical topologies (8 stages).

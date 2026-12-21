@@ -20,6 +20,13 @@ struct Choices {
     std::array<int,2> widths{-1,-1};
 };
 thread_local std::optional<Choices> recording;
+thread_local std::optional<int> panel_sends;
+}
+
+extern "C" int MPI_Isend(const void* buf,int n,MPI_Datatype type,int to,int tag,
+                         MPI_Comm comm,MPI_Request* req) {
+    if (panel_sends && tag==3) ++*panel_sends;
+    return PMPI_Isend(buf,n,type,to,tag,comm,req);
 }
 
 extern "C" int MPI_Allgather(const void* send,int n,MPI_Datatype type,
@@ -445,6 +452,49 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
     if (!rank) std::cout<<"reference ranks="<<ranks<<" period="<<period[0]<<"x"<<period[1]<<"x1 scalar_bytes="
                         <<sizeof(T)<<" max_abs="<<error<<" bad="<<bad<<std::endl;
     if (bad || error>1e-10) MPI_Abort(MPI_COMM_WORLD,2);
+}
+
+// With single-term panels all reuse must cross panel boundaries. Compare
+// output keys and values on each owner as well as actual transfer counts.
+void check_stage_cache(int rank,int ranks) {
+    if (ranks!=2 && ranks!=4) return;
+    constexpr const char* var="LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB";
+    const bool had=std::getenv(var)!=nullptr;
+    const std::string previous=had ? std::getenv(var) : "";
+    const Cell period{2,3,1};
+    for (const char* setting : {"-1","1"}) {
+        setenv(var,rank==0 ? setting : "0",1);
+        PeriodicGW<double> gw(ao,aux,1);
+        bool rejected=false;
+        try { gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period); }
+        catch (const std::exception&) { rejected=true; }
+        if (!rejected) throw std::runtime_error("Invalid or inconsistent CPU cache budget accepted");
+    }
+    auto run=[&](const char* setting,int& sends) {
+        setenv(var,setting,1);
+        PeriodicGW<double> gw(ao,aux,1);
+        gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        gw.set_Cs(fixture<double>(0,rank,ranks,period,true),0.);
+        gw.set_Ws(fixture<double>(1,rank,ranks,period,true),0.);
+        gw.set_Gs(fixture<double>(2,rank,ranks,period,true),0.);
+        panel_sends=0;
+        gw.cal_Sigmas();
+        sends=*panel_sends;
+        panel_sends.reset();
+        MPI_Allreduce(MPI_IN_PLACE,&sends,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        std::map<periodic_detail::Key,std::vector<double>> result;
+        for (const auto& [a,row]:gw.Sigmas) for (const auto& [br,t]:row)
+            result[{a,br.first,br.second[0],br.second[1],br.second[2]}].assign(t.ptr(),t.ptr()+t.shape.get_shape_all());
+        return result;
+    };
+    int before,after;
+    auto baseline=run("0",before);
+    auto cached=run("1",after);
+    if (had) setenv(var,previous.c_str(),1);
+    else unsetenv(var);
+    if (baseline!=cached || after<=0 || after>=before)
+        throw std::runtime_error("Periodic GW stage cache changed outputs or failed to reduce traffic");
+    if (!rank) std::cout<<"CPU panel sends "<<before<<" -> "<<after<<std::endl;
 }
 
 // Check term order exactly in interleave_order(). With a single OpenMP
@@ -1574,6 +1624,7 @@ int main(int argc,char** argv) {
         gw_stars<std::complex<double>>(rank,ranks,gpu);
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
         if (!gpu) {
+            check_stage_cache(rank,ranks);
             verify<double>(rank,ranks,{2,1,1},gpu); verify<std::complex<double>>(rank,ranks,{2,1,1},gpu);
             for (Cell period : {Cell{2,3,1},Cell{2,1,1}}) {
                 schedule_invariance<double>(rank,ranks,period);

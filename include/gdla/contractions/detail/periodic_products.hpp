@@ -36,12 +36,33 @@ void gemm(bool ta,bool tb,int m,int n,int k,const T* a,const T* b,T* out,bool ad
                              b,tb?k:n,add?T(1):T(0),out,n);
 }
 
-// Close21 and Close12 visit W first. All C images joined to that W share
-// the same X, so one CPU panel needs only the last packed W-X product.
+// The worker-local fallback retains the last packed W-X product.
 template<class T> struct ProductScratch {
     std::vector<T> temporary,packed;
     std::optional<Key> last_w;
 };
+
+template<class T>
+void pack_wx(bool reverse, const RI::Tensor<T>& x, const RI::Tensor<T>& w,
+             std::vector<T>& temporary, std::vector<T>& packed) {
+    const std::size_t u=x.shape[0], p=x.shape[1], j=x.shape[2], v=w.shape[reverse ? 0 : 1];
+    temporary.resize(v*p*j);
+    packed.resize(p*v*j);
+    gemm(!reverse,false,v,p*j,u,w.ptr(),x.ptr(),temporary.data());
+    for (std::size_t f=0;f<p;++f) for (std::size_t h=0;h<v;++h)
+        std::copy_n(temporary.data()+(h*p+f)*j,j,packed.data()+(f*v+h)*j);
+}
+
+template<class T>
+void close_wx(bool reverse, const std::vector<T>& packed, const RI::Tensor<T>& c, RI::Tensor<T>& out) {
+    const auto inner=c.shape[0]*c.shape[1];
+    if (reverse) {
+        // Directly accumulate the transpose of packed * C into physical (I,B).
+        gemm(true,true,out.shape[0],out.shape[1],inner,c.ptr(),packed.data(),out.ptr(),true);
+    } else {
+        gemm(false,false,out.shape[0],out.shape[1],inner,packed.data(),c.ptr(),out.ptr(),true);
+    }
+}
 
 template<class T>
 void product(ProductScratch<T>& scratch,Stage stage,const Key& w_key,const RI::Tensor<T>& a,const RI::Tensor<T>& b,
@@ -71,27 +92,18 @@ void product(ProductScratch<T>& scratch,Stage stage,const Key& w_key,const RI::T
         return;
     }
     const bool reverse=stage==Stage::Close12;
-    const size_t u=a.shape[0], p=a.shape[1], j=a.shape[2];
-    const size_t v=c.shape[0];
     if (stage==Stage::Close22 || scratch.last_w!=w_key) {
-        scratch.temporary.resize(v*p*j);
-        scratch.packed.resize(p*v*j);
-        gemm(!reverse,false,v,p*j,u,b.ptr(),a.ptr(),scratch.temporary.data());
-        for (size_t f=0;f<p;++f) for (size_t h=0;h<v;++h)
-            std::copy_n(scratch.temporary.data()+(h*p+f)*j,j,scratch.packed.data()+(f*v+h)*j);
+        pack_wx(reverse,a,b,scratch.temporary,scratch.packed);
         scratch.last_w=w_key;
     }
     if (stage==Stage::Close22) {
-        const size_t s=c.shape[1];
+        const size_t p=a.shape[1], j=a.shape[2], v=c.shape[0], s=c.shape[1];
         scratch.temporary.resize(s*v*j);
         for (size_t f=0;f<s;++f) for (size_t h=0;h<v;++h)
             std::copy_n(c.ptr()+(h*s+f)*j,j,scratch.temporary.data()+(f*v+h)*j);
         gemm(false,true,p,s,v*j,scratch.packed.data(),scratch.temporary.data(),out.ptr(),true);
-    } else if (reverse) {
-        // Directly accumulate the transpose of packed * C into physical (I,B).
-        gemm(true,true,c.shape[2],p,v*j,c.ptr(),scratch.packed.data(),out.ptr(),true);
     } else {
-        gemm(false,false,p,c.shape[2],v*j,scratch.packed.data(),c.ptr(),out.ptr(),true);
+        close_wx(reverse,scratch.packed,c,out);
     }
 }
 } // namespace gdla::contractions::periodic_detail

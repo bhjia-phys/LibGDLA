@@ -3,6 +3,7 @@
 #pragma once
 #include "periodic_loop3.hpp"
 #include "detail/periodic_calibration.hpp"
+#include <charconv>
 
 namespace gdla::contractions {
 
@@ -60,7 +61,16 @@ public:
         using namespace periodic_detail;
         Verdict verdict(comm);
         std::vector<int> spec;
+        int cache_mib = 512;
         verdict.run([&] {
+            if (!engine_.using_gpu()) {
+                if (const char* value = std::getenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB")) {
+                    const auto end = value + std::char_traits<char>::length(value);
+                    const auto parsed = std::from_chars(value, end, cache_mib);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || cache_mib < 0)
+                        throw std::invalid_argument("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB must be a nonnegative integer");
+                }
+            }
             for (const auto& [a, n] : ao_) {
                 const auto m = aux_.count(a) ? aux_.at(a) : 0;
                 spec.insert(spec.end(), {a, int(n), int(m)});
@@ -78,11 +88,13 @@ public:
         const bool paired = can_pair && (!pair || std::string_view(pair) == "1");
         require(comm, !pair || paired || std::string_view(pair) == "0",
                 "LIBGDLA_PERIODIC_GW_PAIR must be 0 or 1");
-        int flags = int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_), root = flags;
-        MPI_Bcast(&root, 1, MPI_INT, 0, comm);
+        std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_), cache_mib};
+        auto root = flags;
+        MPI_Bcast(root.data(), 2, MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic GW setup across ranks");
         engine_.setup(comm, positions, period, compact, paired);
         engine_.cache_gw_host_ = !engine_.using_gpu();
+        engine_.gw_cache_words_ = std::size_t(cache_mib) * ((1u << 20) / sizeof(T));
         compact_ = compact;
         paired_ = paired;
         Sigmas.clear();
