@@ -13,7 +13,7 @@ const std::array<Point, 3> lattice{{{1,0,0}, {0,1,0}, {0,0,1}}};
 const Cell period{3, 1, 1};
 
 template<class T>
-Native<T> field(Field f, int seed, int rank, int ranks) {
+Native<T> field(Field f, int seed, int rank, int ranks, bool real = false) {
     Native<T> data;
     int seq = 0;
     for (int i : {0,1}) for (int j : {0,1}) for (int x = -1; x <= 1; ++x, ++seq) {
@@ -23,7 +23,7 @@ Native<T> field(Field f, int seed, int rank, int ranks) {
         for (int n = 0; n < count(t.shape); ++n) {
             double v = ((seq + seed * 3 + n) % 13 - 6) / 11.;
             if constexpr (std::is_same_v<T,double>) t.ptr()[n] = v;
-            else t.ptr()[n] = T(v, ((seq + seed + n * 5) % 7 - 3) / 8.);
+            else t.ptr()[n] = T(v, real ? 0. : ((seq + seed + n * 5) % 7 - 3) / 8.);
         }
         data[i][{j, r}] = t;
     }
@@ -49,16 +49,18 @@ void compare(const Native<T>& got, const Native<T>& ref, double& err) {
     }
 }
 
+// With real C and V a complex density uses real products for H only. The
+// derivatives then read the same inputs again as complex tensors.
 template<class T>
-void verify(int rank, int ranks, bool gpu) {
+void verify(int rank, int ranks, bool gpu, bool real = false) {
     PeriodicEXX<T> solver(ao, aux);
     solver.use_gpu(gpu);
     RI::Exx<int,int,3,T> ref;
     ref.flag_save_result.dHs = ref.flag_save_result.dHRs = true;
     auto setup = [&](auto& s, MPI_Comm comm, int r, int nr) {
         s.set_parallel(comm, positions, lattice, period);
-        s.set_Cs(field<T>(C, 2, r, nr), 0);
-        s.set_Vs(field<T>(W, 4, r, nr), 0);
+        s.set_Cs(field<T>(C, 2, r, nr, real), 0);
+        s.set_Vs(field<T>(W, 4, r, nr, real), 0);
         s.set_Ds(field<T>(G, 5, r, nr), .22);
         typename PeriodicEXX<T>::Gradient dc, dv;
         typename PeriodicEXX<T>::Strain dcr, dvr;
@@ -289,6 +291,7 @@ int main(int argc, char** argv) {
         finite_difference(rank, gpu);
         verify<double>(rank, ranks, gpu);
         verify<std::complex<double>>(rank, ranks, gpu);
+        verify<std::complex<double>>(rank, ranks, gpu, true);
     } catch (const std::exception& e) {
         std::cerr << "Rank " << rank << ": " << e.what() << std::endl;
         MPI_Abort(MPI_COMM_WORLD, 1);

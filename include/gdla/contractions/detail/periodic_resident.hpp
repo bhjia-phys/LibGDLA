@@ -29,6 +29,7 @@ struct ResidentGWProfile {
     std::size_t mirrored=0,folded_w=0;
     std::size_t resident_real_words=0;
     std::size_t real_pair_terms=0,real_close_terms=0;
+    bool real_cw=false;  // Every product of the last call was a real GEMM.
 };
 
 // Keep at most one extra receive slice, with space for later intermediates.
@@ -112,8 +113,12 @@ class PeriodicDevice {
             real->prepare(n);
         }
         BatchGemm<T> cw,apply,reduce;
-        explicit PairArgs(gpu::Queue q):cw(q),apply(q),reduce(q) {}
+        BatchGemm<double> real_cw,real_apply;
+        explicit PairArgs(gpu::Queue q):cw(q),apply(q),reduce(q),real_cw(q),real_apply(q) {}
     };
+    BatchGemm<double> real_first_{queue_},real_second_{queue_};
+    // std::complex arrays store their real and imaginary lanes in turn.
+    static double* lanes(T* p) { return reinterpret_cast<double*>(p); }
     std::array<std::optional<PairArgs>,8> pair_args_;
     std::size_t pending_pairs_=0;
 
@@ -208,7 +213,8 @@ public:
 
     // Single-sign Pair11 across W keys: every term reads its own W and G.
     // The caller keeps the H outputs of one batch distinct, so the second
-    // GEMM still accumulates directly.
+    // GEMM still accumulates directly. With real C and W the first product
+    // is real, and the second one acts on the columns [Re G, Im G].
     // Batches are queued without waiting: the stream orders every reuse of
     // the scratch panel, and each queued batch keeps its own pinned argument
     // lists until the queue is drained. Call finish_pairs after the last one.
@@ -220,27 +226,122 @@ public:
             const auto& dims=view(C,t.input[0]).shape;
             words+=dims[1]*dims[2]*view(W,t.input[1]).shape[1];
         }
+        const bool real=view(W,batch.front().input[1]).real!=nullptr;
+        if (real) words=(words+1)/2;
         if (pending_pairs_==pair_args_.size() || words>tmp_.capacity()) finish_pairs();
         if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
         tmp_.resize(words);
         auto& slot=pair_args_[pending_pairs_];
         if (!slot) slot.emplace(queue_);
-        slot->cw.prepare(batch.size(),true);
-        slot->apply.prepare(batch.size(),true);
-        auto* tmp=tmp_.data();
-        for (const auto& t:batch) {
-            const auto a=view(C,t.input[0]),b=view(W,t.input[1]),g=view(G,t.input[1]);
-            const auto p=a.shape[1],j=a.shape[2],v=b.shape[1];
-            slot->cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
-            slot->apply.add(j*v,g.shape[1],p,tmp,g.ptr,output(t.out).ptr);
-            tmp+=p*j*v;
+        auto fill=[&](auto& cw,auto& apply,auto* tmp,auto product) {
+            cw.prepare(batch.size(),true);
+            apply.prepare(batch.size(),true);
+            for (const auto& t:batch) {
+                const auto a=view(C,t.input[0]),b=view(W,t.input[1]),g=view(G,t.input[1]);
+                product(cw,apply,tmp,a,b,g,output(t.out));
+                tmp+=a.shape[1]*a.shape[2]*b.shape[1];
+            }
+            GWInterval timer{profile.products};
+            // Count the slot before launching so an exception after the
+            // first upload also drains the queue before the arenas unwind.
+            ++pending_pairs_;
+            cw.launch();
+            apply.launch(1);
+        };
+        if (real)
+            fill(slot->real_cw,slot->real_apply,lanes(tmp_.data()),
+                [](auto& cw,auto& apply,double* tmp,const View& a,const View& b,const View& g,const View& h) {
+                    const auto p=a.shape[1],j=a.shape[2],v=b.shape[1];
+                    cw.add(p*j,v,a.shape[0],a.real,b.real,tmp);
+                    apply.add(j*v,2*g.shape[1],p,tmp,lanes(g.ptr),lanes(h.ptr));
+                });
+        else
+            fill(slot->cw,slot->apply,tmp_.data(),
+                [](auto& cw,auto& apply,T* tmp,const View& a,const View& b,const View& g,const View& h) {
+                    const auto p=a.shape[1],j=a.shape[2],v=b.shape[1];
+                    cw.add(p*j,v,a.shape[0],a.ptr,b.ptr,tmp);
+                    apply.add(j*v,g.shape[1],p,tmp,g.ptr,h.ptr);
+                });
+    }
+
+    // Closures with real C and W. A complex tile enters a real GEMM as twice
+    // the columns when its free AO index is stored last: X is [aux,partner,p]
+    // and H is [aux,partner,i]. Every result has p or i last too. This is the
+    // transpose of the output tile except for Close12.
+    // wc_first forms the real W C before it meets X. This is cheaper than X W
+    // and only applies to Close22, where no two terms share either product.
+    template<class Input,class Output>
+    void real_products(Stage stage,bool wc_first,const std::map<Key,std::vector<const Term*>>& groups,
+                       std::size_t jobs,Input view,Output output) {
+        if (!jobs) return;
+        const bool close11=stage==Stage::Close11,reverse=stage==Stage::Close12;
+        const bool share_wx=stage==Stage::Close21 || reverse;
+        auto coefficient=[&](const Term* t) {
+            const auto c=view(C,t->input[close11 ? 1 : 2]);
+            return stage==Stage::Close22 ? c.swapped : c.real;
+        };
+        std::map<Key,std::size_t> wx;
+        std::vector<std::size_t> offsets;
+        if (!close11) offsets.reserve(jobs);
+        std::size_t ntemp=0,npartial=0,longest=0,nfirst=0;
+        for (const auto& [k,terms]:groups) {
+            longest=std::max(longest,terms.size());
+            npartial+=terms.size()*count(output(k).shape);
+            if (!close11) for (auto t:terms) {
+                if (share_wx) {
+                    const auto [it,fresh]=wx.try_emplace(t->input[1],ntemp);
+                    offsets.push_back(it->second);
+                    if (!fresh) continue;
+                } else offsets.push_back(ntemp);
+                const auto x=view(X,t->input[0]),w=view(W,t->input[1]),c=view(C,t->input[2]);
+                ++nfirst;
+                ntemp+=wc_first ? w.shape[0]*c.shape[1]*c.shape[2]
+                                : 2*w.shape[reverse?0:1]*x.shape[1]*x.shape[2];
+            }
+        }
+        const auto words=(ntemp+1)/2;
+        if (words>tmp_.capacity() && tmp_.capacity()) tmp_.reset();
+        if (npartial>partials_.capacity() && partials_.capacity()) partials_.reset();
+        tmp_.resize(words); partials_.resize(npartial);
+        ensure_ones(longest);
+        real_first_.prepare(nfirst,!wc_first && !reverse);
+        real_second_.prepare(jobs,true);
+        reduce_.prepare(groups.size());
+        auto* tmp=lanes(tmp_.data());
+        std::size_t term=0,pi=0,next=0;
+        for (const auto& [k,terms]:groups) {
+            const auto target=output(k);
+            const auto elements=count(target.shape);
+            reduce_.add(1,elements,int(terms.size()),ones_.data(),partials_.data()+pi,target.ptr);
+            for (auto t:terms) {
+                auto* partial=lanes(partials_.data()+pi);
+                pi+=elements;
+                auto* c=coefficient(t);
+                if (close11) {
+                    const auto h=view(H,t->input[0]);
+                    const auto i=h.shape[0];
+                    real_second_.add(elements/i,2*i,h.shape[1]*h.shape[2],c,lanes(h.ptr),partial);
+                    continue;
+                }
+                const auto offset=offsets[term++];
+                const auto x=view(X,t->input[0]),w=view(W,t->input[1]);
+                const auto u=x.shape[0],p=x.shape[1],j=x.shape[2],v=w.shape[reverse?0:1];
+                const auto s=elements/p;
+                // Shared X W products follow their first consumer.
+                if (offset==next) {
+                    if (wc_first) real_first_.add(u,j*s,v,w.real,c,tmp+offset);
+                    else real_first_.add(v,2*j*p,u,w.real,lanes(x.ptr),tmp+offset);
+                    next+=wc_first ? u*j*s : 2*v*j*p;
+                }
+                if (wc_first) real_second_.add(s,2*p,u*j,tmp+offset,lanes(x.ptr),partial);
+                else real_second_.add(s,2*p,v*j,c,tmp+offset,partial);
+            }
         }
         GWInterval timer{profile.products};
-        // Count the slot before launching so an exception after the
-        // first upload also drains the queue before the arenas unwind.
-        ++pending_pairs_;
-        slot->cw.launch();
-        slot->apply.launch(T(1));
+        real_first_.launch();
+        real_second_.launch();
+        reduce_.launch(T(1)); gpu::sync(queue_);
+        profile.real_close_terms+=jobs;
     }
 
     // W has logical shape [u,v] and transposed storage. X has been transposed
@@ -674,6 +775,75 @@ private:
                     owners_[Screened],owners_[Green],owners_[src],{},period_,emit);
     }
 
+    // Rewrite every tile in place through one bounded panel. emit lists the
+    // copies of a tile from its storage to its place in the panel. All memory
+    // is allocated before the first tile changes, so a failed allocation
+    // leaves the arena as it was.
+    template<class Emit>
+    static void rewrite_tiles(Arena& a,int bytes,bool clear,Emit emit) {
+#if GDLA_HAS_CHI0_KERNELS
+        if (!a.length) return;
+        std::vector<const typename Arena::Block*> tiles;
+        tiles.reserve(a.blocks.size());
+        std::size_t largest=0;
+        for (const auto& [k,b]:a.blocks) {
+            tiles.push_back(&b);
+            largest=std::max(largest,std::size_t(b.size));
+        }
+        std::sort(tiles.begin(),tiles.end(),[](auto* l,auto* r){return l->offset<r->offset;});
+        const auto words=std::min(a.length,std::max<std::size_t>((64u<<20)/sizeof(T),largest));
+        auto q=a.values.handle();
+        ddla::vector<T> panel(q);
+        panel.resize(words);
+        struct Part { std::size_t start,used,first,last; };
+        std::vector<Part> parts;
+        std::vector<ChiCopy> copies;
+        for (const auto* b:tiles) {
+            if (parts.empty() || parts.back().used+b->size>words)
+                parts.push_back({b->offset,0,copies.size(),copies.size()});
+            auto& part=parts.back();
+            emit(*b,a.values.data()+b->offset,panel.data()+part.used,copies);
+            part.used+=b->size;
+            part.last=copies.size();
+        }
+        ddla::vector<ChiCopy> args(q);
+        args.resize(copies.size());
+        gpu::upload(copies.size(),copies.data(),args.data(),q);
+        for (const auto& part:parts) {
+            if (clear) ddla::DDLA_CHECK(ddla::ddlaMemset(q,panel.data(),0,gpu::bytes<T>(part.used)));
+            copy_chi_tiles(ddla::ddlaGetStream(q),args.data()+part.first,part.last-part.first,largest,bytes);
+            ddla::DDLA_CHECK(ddla::ddlaMemcpy(q,a.values.data()+part.start,panel.data(),gpu::bytes<T>(part.used)));
+        }
+        gpu::sync(q);
+#else
+        throw std::logic_error("Compact GW requires device kernels");
+#endif
+    }
+    // Transpose the last two of [outer,rows,cols] in every tile.
+    template<class Dims>
+    static void swap_tiles(Arena& a,Dims dims) {
+        rewrite_tiles(a,sizeof(T),false,[&](const auto& b,T* from,T* to,auto& copies) {
+            const std::array<std::size_t,3> d=dims(b.dims);
+            copies.push_back({from,to,{d[1]*d[2],d[2],1},{d[1]*d[2],1,d[1]},{int(d[0]),int(d[1]),int(d[2])}});
+        });
+    }
+    // Replace the complex values of a real C or W by FP64 ones, or go back.
+    static void split_real(Arena& a,bool pack) {
+        if (a.split==pack) return;
+        rewrite_tiles(a,sizeof(double),!pack,[&](const auto& b,T* from,T* to,auto& copies) {
+            if (!pack) {
+                copies.push_back({from,to,{0,0,1},{0,0,2},{1,1,b.size}});
+                return;
+            }
+            auto* real=reinterpret_cast<double*>(to);
+            copies.push_back({from,real,{0,0,2},{0,0,1},{1,1,b.size}});
+            if (b.dims.size()!=3) return;
+            const auto v=b.dims[0],s=b.dims[1],j=b.dims[2];
+            copies.push_back({from,real+b.size,{2*s*j,2*j,2},{s*j,1,s},{int(v),int(s),int(j)}});
+        });
+        a.split=pack;
+    }
+
     // Rebuild exchanges in the original scalar type. Convert the resident
     // copies only after exact, collective validation of the screened C.
     static void store_real(Arena& a,bool pack) {
@@ -877,7 +1047,7 @@ private:
             // A rank-local failure can leave different C layouts on different
             // peers. Normalize each sender before rebuilding its halo.
             verdict.run([&] {
-                store_real(local,false);
+                restore_complex(local);
                 if (!local.compact_layout) return;
                 std::size_t mx=0;
                 for (const auto& [k,b]:local.blocks) mx=std::max(mx,std::size_t(b.size));
@@ -886,6 +1056,9 @@ private:
                 arrange(local,0,scratch);
                 gpu::sync(engine_.queue());
             });
+            verdict.agree();
+        } else if (s==Screened) {
+            verdict.run([&] { split_real(local,false); });
             verdict.agree();
         }
         halos_[s]=exchange(s,local,verdict,subset);
@@ -1157,6 +1330,12 @@ public:
         classify_gw_coeff(coeff.direct,store,rank_,comm_,verdict);
     }
 
+    // Other contractions read the complex values of the same input.
+    static void restore_complex(Arena& input) {
+        store_real(input,false);
+        split_real(input,false);
+    }
+
     ResidentGWProfile& profile() { return engine_.profile; }
     bool matches(const Stores& stores,bool paired) const {
         return planned_ && paired_plan_==paired && owners_[Coeff]==stores[C]->owner &&
@@ -1426,11 +1605,22 @@ public:
     // cached plan and inputs, so the next call rebuilds them consistently.
     std::unique_ptr<Arena> run(const Inputs& inputs,Verdict& verdict,
                                const ChiXStars& stars,std::size_t& restored,Arena* partner=nullptr,
-                               bool reduce=false,bool real_coeff=false,bool fold_w=false) {
+                               bool reduce=false,bool real_coeff=false,bool fold_w=false,bool real_cw=false) {
         const bool resident_real=real_coeff && GDLA_HAS_CHI0_KERNELS &&
             std::is_same_v<T,std::complex<double>> && (row_waves_ || keep_real_) &&
             std::all_of(aux_.begin(),aux_.end(),[](const auto& a){return a.second<=INT_MAX/2;});
+        // One density with real C and W, as in exchange with a complex
+        // density. X and H tiles then store their free AO index last.
+        // Rotated X tiles need the original order.
+        real_cw=real_cw && !partner && GDLA_HAS_CHI0_KERNELS && stars.empty() &&
+            std::is_same_v<T,std::complex<double>> &&
+            std::all_of(ao_.begin(),ao_.end(),[&](const auto& i) {
+                return std::all_of(aux_.begin(),aux_.end(),[&](const auto& a) {
+                    return a.second*i.second<=std::size_t(INT_MAX/2)/i.second;
+                });
+            });
         engine_.use_real_coeff(real_coeff,resident_real);
+        profile().real_cw=real_cw;
         // Count only the existing agreements between stages. Exchanges
         // and planning include their own synchronization in their timers.
         auto agree=[&] {
@@ -1466,18 +1656,35 @@ public:
             }
             profile().reused_w=hit;
             cached_folded_=fold_w;
+            // The last call may have left the same C or W in another form.
+            if (!real_cw) {
+                verdict.run([&] {
+                    for (auto s:{Coeff,Screened}) for (auto* a:{inputs[s],halos_[s].get()}) if (a) {
+                        if (!resident_real) store_real(*a,false);
+                        split_real(*a,false);
+                    }
+                });
+                agree();
+            }
             load_halo(Coeff,*inputs[Coeff],verdict);
-            if (resident_real) {
+            if (resident_real || real_cw) {
                 verdict.run([&] {
                     for (auto* a:{inputs[Coeff],halos_[Coeff].get()}) {
-                        store_real(*a,true);
+                        store_real(*a,!real_cw);
+                        if (real_cw) split_real(*a,true);
                         profile().resident_real_words+=a->length;
                     }
                 });
                 agree();
             }
-            for (auto s:{Screened,Green})
+            for (auto s:{Screened,Green}) {
                 load_halo(s,*inputs[s],verdict,s==Screened && fold_w ? &folded_route_ : nullptr);
+                if (s!=Screened || !real_cw) continue;
+                verdict.run([&] {
+                    for (auto* a:{inputs[s],halos_[s].get()}) split_real(*a,true);
+                });
+                agree();
+            }
             if (keep_w && !legacy && !hit) {
                 // Owner storage lives across spin channels even without the
                 // cache. Only the receive arena survives longer. Bound this
@@ -1498,10 +1705,21 @@ public:
                 keep_w=fits!=0;
             }
             ddla::vector<T> scratch(engine_.queue());
+            // All closures with real C and W but Close12 add to transposed
+            // output tiles.
+            bool sigma_swapped=real_cw;
+            auto orient_sigma=[&](bool swapped) {
+                if (!real_cw || sigma_swapped==swapped) return;
+                swap_tiles(*sigma_,[&](const RI::Shape_Vector& d) {
+                    return swapped ? std::array<std::size_t,3>{1,d[0],d[1]}
+                                   : std::array<std::size_t,3>{1,d[1],d[0]};
+                });
+                sigma_swapped=swapped;
+            };
             verdict.run([&]{
                 sigma_=zero_output(Sigma);
                 std::size_t mx=0;
-                for (auto a : {inputs[Coeff],halos_[Coeff].get()})
+                if (!real_cw) for (auto a : {inputs[Coeff],halos_[Coeff].get()})
                     for (const auto& [k,b]:a->blocks) mx=std::max(mx,std::size_t(b.size));
                 if (fold_w) for (const auto& [key,w]:reversed_w_)
                     mx=std::max(mx,std::size_t(count(w.dims)));
@@ -1513,10 +1731,11 @@ public:
                 auto dest=output_slot(s);
                 const bool reverse=s==Stage::Close12 && !right_output_.empty();
                 const bool moved=reverse || (s==Stage::Close22 && !close22_.empty());
+                bool swapped=false;
                 std::unique_ptr<Arena> remote;
                 verdict.run([&] {
                     GWInterval stage_timer{profile().stages[static_cast<std::size_t>(s)]};
-                    const int layout=s==Stage::Close22 ? 1 :
+                    const int layout=real_cw ? 0 : s==Stage::Close22 ? 1 :
                                      (s==Stage::Close21 || s==Stage::Close12) ? 2 : 0;
                     arrange(*inputs[Coeff],layout,scratch);
                     arrange(*halos_[Coeff],layout,scratch);
@@ -1524,7 +1743,7 @@ public:
                         halo.reset(); intermediate.reset();
                         intermediate=zero_output(dest,slice ? &slice->keys : nullptr);
                         if (partner && s==Stage::Pair11) other_h=zero_output(Pair,slice ? &slice->keys : nullptr);
-                    }
+                    } else orient_sigma(s!=Stage::Close12);
                     Arena& output=dest==Sigma ? *sigma_ : *intermediate;
                     if (moved) remote=remote_output(reverse ? &right_return_ : nullptr);
                     auto target=[&](const Key& k) {
@@ -1570,7 +1789,9 @@ public:
                         const double start=MPI_Wtime();
                         if (packed_cg<T>(engine_.queue(),s,owners_[Coeff],owners_[Green],
                                          output.blocks,output.values.data(),ao_,aux_,period_,limit_,input,target,
-                                         profile().padded ? no_stars_ : stars,restored,resident_real)) {
+                                         profile().padded ? no_stars_ : stars,restored,
+                                         resident_real || real_cw,real_cw)) {
+                            swapped=real_cw;
                             profile().packed_cg+=MPI_Wtime()-start;
                             return;
                         }
@@ -1645,6 +1866,8 @@ public:
                         }
                         return;
                     }
+                    // Real C and W leave no complex coefficient to any closure.
+                    const bool real_close=real_cw && dest==Sigma;
                     // Products that still need complex C traverse the C rows
                     // by first atom. Materialize a row once, keeping the
                     // imaginary lanes zero across all of its panels.
@@ -1687,11 +1910,12 @@ public:
                                 engine_.drain_pairs();
                                 throw;
                             }
-                        } else engine_.products(s,groups,jobs,product_input,target);
+                        } else if (real_close) engine_.real_products(s,false,groups,jobs,input,target);
+                        else engine_.products(s,groups,jobs,product_input,target);
                         groups.clear(); jobs=0;
                     };
                     auto add=[&](const Term& t) {
-                        if (resident_real) {
+                        if ((resident_real || real_cw) && !real_close) {
                             const int ci=s==Stage::Close11 ? 1 : dest==Sigma ? 2 : 0;
                             const int atom=t.input[ci][0];
                             if (!current || *current!=atom) {
@@ -1764,12 +1988,18 @@ public:
                         // (output, X partner), the others variable-size batches.
                         // Close21 and Close12 still share X W within a batch.
                         // Each output keeps its terms in traversal order within a batch.
-                        struct Batch { std::map<Key,std::vector<const Term*>> groups; std::size_t jobs=0; };
+                        // Large C keep the X W order, as in the paired Close22.
+                        struct Batch {
+                            std::map<Key,std::vector<const Term*>> groups;
+                            std::size_t jobs=0;
+                            bool wc_first=false;
+                        };
                         std::map<std::vector<std::size_t>,Batch> batches;
                         const auto ops=operands(s);
                         std::vector<std::size_t> shapes;
                         auto launch=[&](Batch& b) {
-                            engine_.products(s,b.groups,b.jobs,input,target);
+                            if (real_cw) engine_.real_products(s,b.wc_first,b.groups,b.jobs,input,target);
+                            else engine_.products(s,b.groups,b.jobs,input,target);
                             b.groups.clear(); b.jobs=0;
                         };
                         local_terms(s,slice,[&](const Term& t) {
@@ -1778,7 +2008,10 @@ public:
                             for (int i=0;i<ops.count;++i)
                                 for (auto d:shape(ops.field[i],t.input[i],ao_,aux_)) shapes.push_back(d);
                             for (auto d:shape(G,t.out,ao_,aux_)) shapes.push_back(d);
+                            const bool wc=real_cw && share_wc(s,true,inputs[Coeff]->direct,t.input[2]);
+                            shapes.push_back(wc);
                             auto& b=batches[shapes];
+                            b.wc_first=wc;
                             b.groups[t.out].push_back(&t);
                             if (++b.jobs==capacity) launch(b);
                         });
@@ -1802,6 +2035,10 @@ public:
                     verdict.run([&] {
                         // The reduction panel is dead before the next halo is allocated.
                         engine_.release_work();
+                        if (real_cw && !swapped) swap_tiles(*intermediate,[&](const RI::Shape_Vector& d) {
+                            return s==Stage::Pair11 ? std::array<std::size_t,3>{1,d[0],d[1]*d[2]}
+                                                    : std::array<std::size_t,3>{d[0],d[1],d[2]};
+                        });
                         if (s==Stage::Pair11 && last &&
                             gw_release_w(keep_w,hit,reuse_spins_,legacy,fold_w)) {
                             // Close11 uses only H and C.
@@ -1942,7 +2179,10 @@ public:
                     sigma_.swap(other_sigma);
                 }
             });
-            verdict.run([&]{ gpu::sync(engine_.queue()); });
+            verdict.run([&]{
+                orient_sigma(false);
+                gpu::sync(engine_.queue());
+            });
             agree();
             return other_sigma;
         } catch (...) {
