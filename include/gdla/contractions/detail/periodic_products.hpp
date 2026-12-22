@@ -42,6 +42,79 @@ template<class T> struct ProductScratch {
     std::optional<Key> last_w;
 };
 
+// Near cancellation between Close22 and Close21 amplifies changes to
+// the large terms. Keep XW for C images with unusually large entries
+// relative to their central atom. All images still contribute in FP64.
+template<class T>
+void classify_gw_coeff(std::set<Key>& direct, const Store<T>& store, int rank,
+                       MPI_Comm comm, Verdict& verdict) {
+    std::vector<double> magnitudes;
+    verdict.run([&] {
+        magnitudes.reserve(store.owner.size());
+        for (const auto& [k,r]:store.owner) {
+            double peak=0.;
+            if (r==rank) {
+                const auto& t=store.local.at(k);
+                for (int i=0,n=count(t.shape);i<n;++i)
+                    peak=std::max(peak,std::abs(t.ptr()[i]));
+            }
+            magnitudes.push_back(peak);
+        }
+    });
+    verdict.agree();
+    for (std::size_t i=0;i<magnitudes.size();) {
+        const int n=int(std::min<std::size_t>(INT_MAX,magnitudes.size()-i));
+        MPI_Allreduce(MPI_IN_PLACE,magnitudes.data()+i,n,MPI_DOUBLE,MPI_MAX,comm);
+        i+=n;
+    }
+    verdict.run([&] {
+        std::size_t i=0;
+        std::vector<double> row;
+        for (auto begin=store.owner.begin();begin!=store.owner.end();) {
+            auto end=begin;
+            row.clear();
+            for (;end!=store.owner.end() && end->first[0]==begin->first[0];++end)
+                row.push_back(magnitudes[i+row.size()]);
+            auto median=row.begin()+row.size()/2;
+            std::nth_element(row.begin(),median,row.end());
+            for (;begin!=end;++begin,++i)
+                if (magnitudes[i]>16.*(*median)) direct.insert(begin->first);
+        }
+    });
+    verdict.agree();
+}
+
+// X is [u,p,j], W is [u,v] and C is [v,s,j]. Pack WC once for both
+// signs. Reuse the same worker scratch for each X transpose in turn.
+template<class T>
+bool paired_close22(ProductScratch<T>& scratch, const RI::Tensor<T>& plus,
+                    const RI::Tensor<T>& minus, const RI::Tensor<T>& w,
+                    const RI::Tensor<T>& c, RI::Tensor<T>& first, RI::Tensor<T>& second) {
+    const auto u=w.shape[0],v=w.shape[1],p=plus.shape[1],j=c.shape[2],s=c.shape[1];
+    // Fall back for skewed shapes that increase either GEMM work or the
+    // temporary beyond the space for the two original signed products.
+    if (s*j>std::size_t(INT_MAX)/u || u*s>2*std::max(p*v,s*v) ||
+        double(s)*u*(v+2*p)>2.*p*v*(u+s)) return false;
+    auto& tmp=scratch.temporary;
+    auto& wc=scratch.packed;
+    tmp.resize(u*s*j);
+    wc.resize(u*s*j);
+    gemm(false,false,u,s*j,v,w.ptr(),c.ptr(),tmp.data());
+    auto pack=[&](const T* src,T* dst,std::size_t rows) {
+        for (std::size_t h=0;h<u;++h) for (std::size_t l=0;l<rows;++l)
+            std::copy_n(src+(h*rows+l)*j,j,dst+(l*u+h)*j);
+    };
+    pack(tmp.data(),wc.data(),s);
+    tmp.resize(u*p*j);
+    auto close=[&](const auto& x,auto& out) {
+        pack(x.ptr(),tmp.data(),p);
+        gemm(false,true,p,s,u*j,tmp.data(),wc.data(),out.ptr(),true);
+    };
+    close(plus,first);
+    close(minus,second);
+    return true;
+}
+
 template<class T>
 void pack_wx(bool reverse, const RI::Tensor<T>& x, const RI::Tensor<T>& w,
              std::vector<T>& temporary, std::vector<T>& packed) {

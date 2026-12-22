@@ -62,8 +62,15 @@ public:
         Verdict verdict(comm);
         std::vector<int> spec;
         int cache_mib = 512;
+        bool transpose=false;
         verdict.run([&] {
             if (!engine_.using_gpu()) {
+                if (const char* value=std::getenv("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE")) {
+                    const std::string_view option(value);
+                    if (option!="0" && option!="1")
+                        throw std::invalid_argument("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE must be 0 or 1");
+                    transpose=option=="1";
+                }
                 if (const char* value = std::getenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB")) {
                     const auto end = value + std::char_traits<char>::length(value);
                     const auto parsed = std::from_chars(value, end, cache_mib);
@@ -88,12 +95,13 @@ public:
         const bool paired = can_pair && (!pair || std::string_view(pair) == "1");
         require(comm, !pair || paired || std::string_view(pair) == "0",
                 "LIBGDLA_PERIODIC_GW_PAIR must be 0 or 1");
-        std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_), cache_mib};
+        std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) + 8 * int(transpose), cache_mib};
         auto root = flags;
         MPI_Bcast(root.data(), 2, MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic GW setup across ranks");
         engine_.setup(comm, positions, period, compact, paired);
         engine_.cache_gw_host_ = !engine_.using_gpu();
+        engine_.cpu_transpose_=transpose && paired && std::is_same_v<T,double>;
         engine_.gw_cache_words_ = std::size_t(cache_mib) * ((1u << 20) / sizeof(T));
         compact_ = compact;
         paired_ = paired;
@@ -146,6 +154,8 @@ public:
         stars.validate(engine_.comm_handle(),engine_.period_,ao_,aux_,std::is_same_v<T,std::complex<double>>);
         engine_.gw_stars_ = std::move(stars);
     }
+    // Number of CPU transpose partners restored per sign on the last call.
+    std::size_t restored_sigma_blocks() const { return engine_.restored_sigma_; }
     std::size_t restored_x_blocks() const { return engine_.restored_x_; }
 
     void set_Cs(const Native& v, double t, const std::string& s = "") { engine_.set_AB(v, t, s); }

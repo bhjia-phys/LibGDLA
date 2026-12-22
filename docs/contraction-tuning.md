@@ -350,7 +350,8 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   controls the per-rank budget for immutable remote operands retained
   between panels in a stage. The default is 512 MiB. Set it to 0 for a
   comparison with temporary receives only. The setting must match across
-  ranks at `set_parallel`. Each sender gets an equal share. The receiver
+  ranks at `set_parallel`. Paired calls can [stage a full exchange](#cpu-paired-gw).
+  With panel-by-panel exchange each sender gets an equal share. The receiver
   charges both signs together for time-dependent blocks and at least
   4 KiB per entry. Unused space is allocated on demand. The budget excludes
   metadata, temporary receives, BLAS scratch and shared W·X products
@@ -398,10 +399,47 @@ publishes neither new result. Rebuild applications using these headers.
 
 The CPU shares the schedule, C and W transfers, and the Pair11 CᵀW
 product. Each worker accumulates both signs for the same output.
-Close22 keeps the single-sign XW order. Close21 and Close12 keep
+Close22 can share WC. Close21 and Close12 keep
 separate W-X caches. Allow space for both signs of the current
 intermediate, receive buffers, scratch and results. See the
 [compact GPU path](#memory-limited-periodic-gpu-gw) for its separate layout rules.
+
+#### CPU paired GW
+
+For each stage, the CPU planner bounds the aggregate storage of the
+operand directories, including locally owned blocks and both copies of
+the varying field. Each reference costs at least 4 KiB. If that bound
+fits the cache budget and neither the send nor receive bound exceeds
+32,768 requests per rank, exchange only the required remote blocks
+before evaluating local panels. With one rank the exchange is empty.
+This path uses up to 128 terms per panel by default. Other stages keep
+the 32-term default and retain blocks between exchanges. An explicit
+constructor width applies to both paths.
+
+For example, with four MPI ranks per node,
+`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB=8192` allows up to 32 GiB per node
+for retained inputs. Account for the other application allocations and
+MPI buffers separately. Compare both wall time and the node high-water
+mark with the default on the same input.
+
+The paired Close22 product can share W·C across the two X fields. After
+folding and screening, both backends keep (X·W)·C for blocks whose peak
+absolute entry exceeds 16 times the upper median for the central atom.
+CPU also checks work and workspace for skewed dimensions. Reassociation
+can change rounding relative to two separate calls.
+
+Set `LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE=1` on all ranks before setup to
+try transpose reconstruction for paired real CPU GW. The default is 0.
+Both signed G fields and W must have complete reversed keys and satisfy
+the transpose relation after screening. The maximum absolute residual
+for each field must be at most 64 double-precision epsilons times its
+maximum absolute entry. C must be finite. Otherwise both orientations
+are computed. Explicit output sectors also bypass reconstruction.
+For each distinct pair (I,J,R) and (J,I,−R), the solver evaluates one
+representative and returns its transpose to the original owner.
+Self-mirrors are evaluated directly. `restored_sigma_blocks()` reports
+the global count per sign. Check numerical agreement and timings on
+representative inputs before enabling this option in production.
 
 ## Gamma polarizability on GPUs
 

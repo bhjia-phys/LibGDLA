@@ -1191,44 +1191,8 @@ public:
         :engine_(q),transport_(transport),comm_(comm),rank_(rank),ranks_(ranks),
          period_(period),ao_(ao),aux_(aux),limit_(limit) {}
 
-    // Near cancellation between Close22 and Close21 amplifies changes to
-    // the large terms. Keep XW for C images with unusually large entries
-    // relative to their central atom. All images still contribute in FP64.
     void classify_coeff(Arena& coeff,const Store<T>& store,Verdict& verdict) const {
-        std::vector<double> magnitudes;
-        verdict.run([&] {
-            magnitudes.reserve(store.owner.size());
-            for (const auto& [k,r]:store.owner) {
-                double peak=0.;
-                if (r==rank_) {
-                    const auto& t=store.local.at(k);
-                    for (int i=0,n=count(t.shape);i<n;++i)
-                        peak=std::max(peak,std::abs(t.ptr()[i]));
-                }
-                magnitudes.push_back(peak);
-            }
-        });
-        verdict.agree();
-        for (std::size_t i=0;i<magnitudes.size();) {
-            const int n=int(std::min<std::size_t>(INT_MAX,magnitudes.size()-i));
-            MPI_Allreduce(MPI_IN_PLACE,magnitudes.data()+i,n,MPI_DOUBLE,MPI_MAX,comm_);
-            i+=n;
-        }
-        verdict.run([&] {
-            std::size_t i=0;
-            std::vector<double> row;
-            for (auto begin=store.owner.begin();begin!=store.owner.end();) {
-                auto end=begin;
-                row.clear();
-                for (;end!=store.owner.end() && end->first[0]==begin->first[0];++end)
-                    row.push_back(magnitudes[i+row.size()]);
-                auto median=row.begin()+row.size()/2;
-                std::nth_element(row.begin(),median,row.end());
-                for (;begin!=end;++begin,++i)
-                    if (magnitudes[i]>16.*(*median)) coeff.direct.insert(begin->first);
-            }
-        });
-        verdict.agree();
+        classify_gw_coeff(coeff.direct,store,rank_,comm_,verdict);
     }
 
     ResidentGWProfile& profile() { return engine_.profile; }
