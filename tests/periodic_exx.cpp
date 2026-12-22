@@ -82,18 +82,21 @@ void verify(int rank, int ranks, bool gpu) {
         err = std::max(err, std::abs(solver.energy - ref.energy));
     };
     check();
-    ref.cal_force(); ref.cal_stress();
-    solver.cal_force(true); solver.cal_stress(true);
-    for (int i = 0; i < 3; ++i) {
-        for (int j : {0,1}) {
-            compare(solver.dHs[i][j], ref.dHs[i][j], err);
-            err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
+    const auto check_derivatives = [&] {
+        ref.cal_force(); ref.cal_stress();
+        solver.cal_force(true); solver.cal_stress(true);
+        for (int i = 0; i < 3; ++i) {
+            for (int j : {0,1}) {
+                compare(solver.dHs[i][j], ref.dHs[i][j], err);
+                err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
+            }
+            for (int j = 0; j < 3; ++j) {
+                compare(solver.dHRs[i][j], ref.dHRs[i][j], err);
+                err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
+            }
         }
-        for (int j = 0; j < 3; ++j) {
-            compare(solver.dHRs[i][j], ref.dHRs[i][j], err);
-            err = std::max(err, std::abs(solver.stress(i,j) - ref.stress(i,j)));
-        }
-    }
+    };
+    check_derivatives();
     // Contract the same screened dH with a different unscreened sparse
     // density, distributed independently of the inner density.
     const auto outer = field<T>(G, 19, 0, 1);
@@ -129,6 +132,9 @@ void verify(int rank, int ranks, bool gpu) {
     solver.set_Ds(field<T>(G, 10, rank, ranks), 0);
     solver.cal_Hs();
     check();
+    // Reuse every derivative with a different density after its remote
+    // copies have been released. This exercises the second spin channel.
+    check_derivatives();
     if (!rank) std::cout << "EXX H/energy/delta/force/stress scalar=" << sizeof(T)
                          << " ranks=" << ranks << " gpu=" << gpu << " error=" << err << std::endl;
     if (!(err < 1e-10)) throw std::runtime_error("EXX reference mismatch");
