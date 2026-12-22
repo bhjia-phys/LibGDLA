@@ -636,11 +636,15 @@ void check_paired_cpu(int rank,int ranks) {
         gw.set_Gs(field(.5,pass==2),0,"p");
         gw.set_Gs(field(-.25,pass==3),0,"m");
         panel_agreements=0;
+        panel_sends=0;
         if (!gw.try_cal_Sigmas_pair("","",{"p","m"},result))
             throw std::runtime_error("CPU pair declined");
         int count=*panel_agreements;
+        int sends=*panel_sends;
         panel_agreements.reset();
-        return count;
+        panel_sends.reset();
+        MPI_Allreduce(MPI_IN_PLACE,&sends,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        return std::pair{count,sends};
     };
     auto compare=[](const Result& a,const Result& b) {
         for (int sign:{0,1}) {
@@ -658,14 +662,18 @@ void check_paired_cpu(int rank,int ranks) {
     };
     for (int pass=0;pass<5;++pass) {
         Result full,actual;
-        const int before=run(plain,pass,full);
+        const int before=run(plain,pass,full).first;
+        const auto [after,staged_sends]=run(staged,pass,actual);
+        compare(full,actual);
         if (!pass) {
-            const int after=run(staged,pass,actual);
             if (after>=before) throw std::runtime_error("No reduction in CPU GW agreements");
-            compare(full,actual);
             if (!rank) std::cout<<"CPU paired agreements "<<before<<" -> "<<after<<std::endl;
         }
-        run(checked,pass,actual);
+        const int sends=run(checked,pass,actual).second;
+        // With asymmetric W or G both orientations still run. Only reuse
+        // of remote operands across closures can remove these sends.
+        if (ranks>1 && ranks<=5 && sends>=staged_sends)
+            throw std::runtime_error("No reduction in paired CPU GW transfers");
         if (checked.restored_sigma_blocks()!=((pass==0 || pass==4) ? 2u : 0u))
             throw std::runtime_error("Incorrect paired CPU transpose dispatch");
         compare(full,actual);
@@ -1872,6 +1880,22 @@ void check_real_coefficients() {
     }
 }
 
+void check_wx_panels() {
+    using namespace periodic_detail;
+    // Two signed 128 x 128 x 64 products per W take 16 MiB.
+    // The other orientation exceeds the entire budget with one W.
+    RI::Tensor<double> x({1,128,128}),w({129,64});
+    auto get=[&](int slot,const Key&) -> const auto& { return slot ? w : x; };
+    std::vector<Term> terms(6);
+    for (int i=0;i<6;++i) terms[i].input[1][0]=i/2;
+    if (wx_panel_end<double>(Stage::Close21,terms,0,6,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,1,6,get)!=4 ||
+        wx_panel_end<double>(Stage::Close21,terms,4,6,get)!=6 ||
+        wx_panel_end<double>(Stage::Close12,terms,0,6,get)!=2 ||
+        wx_panel_end<double>(Stage::Close12,terms,3,6,get)!=4)
+        throw std::runtime_error("Incorrect paired W*X panel boundary");
+}
+
 void check_common_gw_plan() {
     using namespace periodic_detail;
     if (gw_local_panel(Stage::LeftCG,2048)!=128 || gw_local_panel(Stage::Pair11,4096)!=256 ||
@@ -1947,6 +1971,7 @@ int main(int argc,char** argv) {
 #endif
         check_real_coefficients();
         check_common_gw_plan();
+        check_wx_panels();
         check_screening_order(rank,ranks);
         check_w_distribution(rank,ranks);
         if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
