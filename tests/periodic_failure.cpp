@@ -219,7 +219,8 @@ int main(int argc, char** argv) {
             // Two terms per batch give many exchanges for a failure to interrupt.
             PeriodicGW<double> gw(ao, aux, 2);
             gw.use_gpu(!mode.empty());
-            check_setup_failure(gw, 3 * sizeof(int), rank);
+            // Loop3 compares the atom id and three dimensions on each side.
+            check_setup_failure(gw, positions.size() * 7 * sizeof(int), rank);
             check_setup_failure(gw, sizeof(periodic_detail::Comm), rank);
             gw.set_parallel(MPI_COMM_WORLD, positions, lattice, period);
             gw.set_Cs(fixture(0, rank, ranks), 0, "c");

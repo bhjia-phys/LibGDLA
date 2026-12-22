@@ -22,7 +22,7 @@ namespace gdla::contractions {
 
 template<class T = double>
 class PeriodicLoop3 {
-    template<class> friend class PeriodicGW;
+    template<class> friend class PeriodicCWCG;
     using Key = periodic_detail::Key;
     using Store = periodic_detail::Store<T>;
     using Directory = periodic_detail::Directory;
@@ -139,7 +139,7 @@ public:
     }
 
 private:
-    // Only PeriodicGW can select the compact executor. All solvers share
+    // Only PeriodicCWCG can select the compact executor. All solvers share
     // typed fields, distribution, scratch planning and Matrix import/export.
     void setup(MPI_Comm comm, const std::map<int, Position>& positions,
                Cell period, [[maybe_unused]] bool compact, [[maybe_unused]] bool paired) {
@@ -350,7 +350,7 @@ public:
         rn[link_index(e[0])] = names[2];
         rn[link_index(e[1])] = names[3];
         Native result;
-        execute(&label, 1, rn, 1.0, false, true, &result);
+        execute(&label, 1, rn, 1.0, Operation::Replace, true, &result);
         return result;
     }
 
@@ -358,13 +358,13 @@ public:
     // into result, sharing intermediates and device halos across patterns.
     void cal_loop3(const std::vector<Pattern>& labels, Native& result, double fac_add = 1.0,
                    const std::map<Link, std::string>& names = {}) {
-        execute(labels.data(), labels.size(), to_role_names(names), fac_add, true, true, &result);
+        execute(labels.data(), labels.size(), to_role_names(names), fac_add, Operation::Accumulate, true, &result);
     }
 
     // Zero-allocation entry point that replaces result atomically on success.
     void cal_loop3_replace(const Pattern* labels, std::size_t nlabels, Native& result,
                            const RoleNames& names = {}) {
-        execute(labels, nlabels, names, 1.0, false, true, &result);
+        execute(labels, nlabels, names, 1.0, Operation::Replace, true, &result);
     }
 
     // Device-resident output (matches PeriodicGW::cal_Sigmas_device).
@@ -372,7 +372,7 @@ public:
                           const RoleNames& names = {}) {
         if (!gpu_requested_ || !comm_)
             throw std::logic_error("Device output requires periodic Loop3 device residency");
-        execute(labels, nlabels, names, 1.0, false, false, nullptr);
+        execute(labels, nlabels, names, 1.0, Operation::Replace, false, nullptr);
     }
     void cal_loop3_device(const std::vector<Pattern>& labels,
                           const std::map<Link, std::string>& names = {}) {
@@ -474,7 +474,7 @@ public:
         }
 #endif
         Native result;
-        execute(&label, 1, rn, 1.0, false, true, &result);
+        execute(&label, 1, rn, 1.0, Operation::Replace, true, &result);
         export_result(result, out, cell);
     }
 
@@ -967,8 +967,13 @@ private:
         return fit == fields_.end() ? nullptr : fit->second.get();
     }
 
+    // A CWCG call replaces its output with all four attachments of the same
+    // C, W and G. EXX derivatives and density increments use general Loop3,
+    // even when their input directories happen to match a cached CWCG plan.
+    enum class Operation { Replace, Accumulate, CWCG };
+
     void execute(const Pattern* labels, std::size_t nlabels_sz, const RoleNames& names,
-                 double fac_add, bool may_accumulate, bool download, Native* out_host,
+                 double fac_add, Operation operation, bool download, Native* out_host,
                  const Input* partner = nullptr, Native* other_out = nullptr) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
@@ -976,9 +981,13 @@ private:
         // Local failures are agreed before every exchange and before return.
         Verdict verdict(comm_->value);
 
+        const bool cwcg = operation == Operation::CWCG;
+        const OutputSectors unrestricted;
+        const auto& sectors = cwcg ? sectors_ : unrestricted;
         restored_x_ = restored_sigma_ = 0;
 #if DDLA_HAS_GPU
-        if (compact_gw_) compact_gw_->profile() = {};
+        auto* compact = cwcg ? compact_gw_.get() : nullptr;
+        if (compact) compact->profile() = {};
 #endif
         // Collective agreement on labels and fac_add.
         int nlabels = int(nlabels_sz), root_nlabels = nlabels;
@@ -1006,7 +1015,7 @@ private:
         // Agree collectively on accumulation mode so ranks with zero local prior
         // blocks participate identically in ownership pinning and host commit.
         bool accumulate_into_result = false;
-        if (may_accumulate && out_host) {
+        if (operation == Operation::Accumulate && out_host) {
             int has_existing = 0;
             for (const auto& [a, row] : *out_host) {
                 for (const auto& [br, tile] : row) {
@@ -1101,8 +1110,10 @@ private:
 
         plan_stats_ = {};
         if (patterns.empty()) {
-            gw_host_plan_.reset();
-            gw_cost_.reset();
+            if (cwcg) {
+                gw_host_plan_.reset();
+                gw_cost_.reset();
+            }
 #if DDLA_HAS_GPU
             if (device_) {
                 device_result_.clear();
@@ -1131,23 +1142,23 @@ private:
         // the same Loop3 directories and the same GPU input allocations.
         const auto& gw = patterns.front();
         const std::array<const Store*, 5> stores{&gw.a->store, &gw.w->store, &gw.g->store};
-        const bool mirrors=compact_gw_ && check_spinor_ && download && other_out && can_mirror(gw,partner);
+        const bool mirrors=compact && check_spinor_ && download && other_out && can_mirror(gw,partner);
         auto run_compact = [&] {
-            planned(compact_gw_->output_owners()->size());
-            plan_stats_.reused = compact_gw_->profile().reused;
-            compact_gw_->profile().plan = plan_stats_.seconds;
+            planned(compact->output_owners()->size());
+            plan_stats_.reused = compact->profile().reused;
+            compact->profile().plan = plan_stats_.seconds;
             device_result_.clear();
             // A numerically screened zero may break covariance of one
             // star. Contract its blocks directly even on a now full grid.
             const bool padded = gw.g->padded || (partner && partner->padded);
-            compact_gw_->profile().padded = padded;
-            auto other = compact_gw_->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
+            compact->profile().padded = padded;
+            auto other = compact->run({gw.a->device.get(), gw.w->device.get(), gw.g->device.get()},
                                           verdict, gw_stars_, restored_x_,
                                           partner ? partner->device.get() : nullptr,mirrors,
                                           partner && gw.a==gw.b &&
-                                              (gw.a->real || (sectors_.active() && gw.a->sector_real)),
+                                              (gw.a->real || (sectors.active() && gw.a->sector_real)),
                                           partner && check_spinor_ && gw.w->adjoint);
-            auto first = compact_gw_->take_result();
+            auto first = compact->take_result();
             if (download) {
                 Native result;
                 verdict.run([&] {
@@ -1155,8 +1166,8 @@ private:
                     if (other_out) *other_out = download_arena(*other);
                 });
                 verdict.agree();
-                if (compact_gw_->profile().mirrored) {
-                    const auto& owners=*compact_gw_->output_owners();
+                if (compact->profile().mirrored) {
+                    const auto& owners=*compact->output_owners();
                     restore_spinor(result,owners,out_shape,verdict,first.get());
                     restore_spinor(*other_out,owners,out_shape,verdict,nullptr);
                 }
@@ -1164,13 +1175,13 @@ private:
             }
             device_result_.out_row = last_out_row_ = out_row;
             device_result_.out_col = last_out_col_ = out_col;
-            device_result_.out_owner = compact_gw_->output_owners();
+            device_result_.out_owner = compact->output_owners();
             device_result_.arena = std::move(first);
             device_result_.valid = true;
         };
-        if (compact_gw_) {
-            if (compact_gw_->matches(stores, partner != nullptr)) {
-                compact_gw_->profile().reused = true;
+        if (compact) {
+            if (compact->matches(stores, partner != nullptr)) {
+                compact->profile().reused = true;
                 run_compact();
                 return;
             }
@@ -1179,7 +1190,7 @@ private:
             std::vector<std::uint64_t> req_ids;
             int matched = 0;
             verdict.run([&] {
-                matched = gpu_plan_matches(
+                matched = gpu_plan_.restricted == sectors.active() && gpu_plan_matches(
                     labels, nlabels_sz, names,
                     accumulate_into_result ? &existing_owner : nullptr,
                     current_inputs, req_ids) ? 1 : 0;
@@ -1209,8 +1220,8 @@ private:
         // Query once on a compact plan miss. Never enter a collective
         // inside the allocation/graph traversal guarded by verdict.run.
         bool shared_row = false;
-        const bool budget_rows = compact_gw_ && partner && check_spinor_ &&
-            !sectors_.active() && !accumulate_into_result && !gw_weights_ &&
+        const bool budget_rows = compact && partner && check_spinor_ &&
+            !sectors.active() && !accumulate_into_result && !gw_weights_ &&
             gw_layout_ == GwLayout::Auto && left_[1].size() >= 2 &&
             stores[G]->owner.size()/ranks_ >= 16;
         unsigned long long free_min = 0;
@@ -1226,9 +1237,9 @@ private:
         // Plan deduplicated intermediates and reachable outputs.
         verdict.run([&] {
             const auto& first = patterns.front();
-            const bool reuse = gw_host_plan_ &&
+            const bool reuse = cwcg && gw_host_plan_ &&
                 gw_host_plan_->inputs.matches(first.a->store.owner, first.w->store.owner, first.g->store.owner);
-            if (!reuse) {
+            if (cwcg && !reuse) {
                 gw_cost_.reset();
                 gw_host_plan_.reset();
             }
@@ -1320,7 +1331,7 @@ private:
                     visit_loop3(Stage::Close22, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.left_id].dir, empty, period_,
                                 [&](const Term& t) {
-                                    if (!sectors_.accepts(t.out)) return;
+                                    if (!sectors.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.left_id].dir.at(t.input[0]) = 0;
                                     if (gpu_requested_ && partner)
@@ -1337,7 +1348,7 @@ private:
                     visit_loop3(Stage::Close21, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.left_id].dir, empty, period_,
                                 [&](const Term& t) {
-                                    if (!sectors_.accepts(t.out)) return;
+                                    if (!sectors.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.left_id].dir.at(t.input[0]) = 0;
                                     count({right_[p.cp.axis_b].at(t.input[2][0]),
@@ -1351,7 +1362,7 @@ private:
                     visit_loop3(Stage::Close12, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.right_id].dir, empty, period_,
                                 [&](const Term& t) {
-                                    if (!sectors_.accepts(t.out)) return;
+                                    if (!sectors.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.right_id].dir.at(t.input[0]) = 0;
                                     count({left_[p.cp.axis_a].at(t.input[2][0]),
@@ -1365,7 +1376,7 @@ private:
                     visit_loop3(Stage::Close11, p.a->store.owner, p.b->store.owner, p.w->store.owner,
                                 p.g->store.owner, interms[p.pair_id].dir, empty, period_,
                                 [&](const Term& t) {
-                                    if (!sectors_.accepts(t.out)) return;
+                                    if (!sectors.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.pair_id].dir.at(t.input[0]) = 0;
                                 });
@@ -1376,7 +1387,7 @@ private:
                     visit_loop3(Stage::CloseCrossed, empty, empty, empty, empty,
                                 interms[p.left_id].dir, interms[p.right_id].dir, period_,
                                 [&](const Term& t) {
-                                    if (!sectors_.accepts(t.out)) return;
+                                    if (!sectors.accepts(t.out)) return;
                                     outputs.insert(t.out);
                                     interms[p.left_id].dir.at(t.input[0]) = 0;
                                     interms[p.right_id].dir.at(t.input[1]) = 0;
@@ -1400,12 +1411,12 @@ private:
             bool common_rows = false;
             // Explicit sector rows use the ordinary per-stage skew and size
             // guards. Automatic planning still assumes complete output rows.
-            if (compact_gw_ && gw_layout_ == GwLayout::Row) {
+            if (compact && gw_layout_ == GwLayout::Row) {
                 policy = Placement::GwRows;
-                if (sectors_.active() && (!accumulate_into_result || existing_owner.empty()))
-                    sector_groups = gw_sector_groups(sectors_.placement_keys(outputs), ranks_, output_bytes);
+                if (sectors.active() && (!accumulate_into_result || existing_owner.empty()))
+                    sector_groups = gw_sector_groups(sectors.placement_keys(outputs), ranks_, output_bytes);
             }
-            if (compact_gw_ && !sectors_.active()) {
+            if (compact && !sectors.active()) {
                 if (gw_layout_ == GwLayout::Auto && !accumulate_into_result) {
                     out_owner = place_3d(outputs, ranks_, output_bytes);
                     const GwRowBudget budget{std::size_t(free_min),panel_terms_,stores[C]->owner};
@@ -1453,7 +1464,7 @@ private:
             }
             if (out_owner.empty() && (!accumulate_into_result || existing_owner.empty())) {
                 // Place all irreducible keys first so screened spin channels agree on owners.
-                out_owner = place_periodic(sectors_.placement_keys(outputs), ranks_, policy, output_bytes,
+                out_owner = place_periodic(sectors.placement_keys(outputs), ranks_, policy, output_bytes,
                                            sector_groups);
                 if (out_owner.size() != outputs.size()) {
                     for (auto it = out_owner.begin(); it != out_owner.end();) {
@@ -1474,9 +1485,9 @@ private:
                     out_owner.merge(placed);
                 }
             }
-            // Only the GW facade can install weights. Sector ownership
+            // Only CWCG installs weights. Sector ownership
             // and explicit compact layouts always take precedence.
-            if (gw_weights_ && !sectors_.active() && !accumulate_into_result
+            if (cwcg && gw_weights_ && !sectors.active()
 #if DDLA_HAS_GPU
                 && gw_layout_ == GwLayout::Auto
 #endif
@@ -1488,7 +1499,7 @@ private:
             }
             // set_symmetry invalidates this plan. Cache the pruned directories
             // before execution splits off any symmetry-related X images.
-            if (cache_gw_host_ && !accumulate_into_result) {
+            if (cwcg && cache_gw_host_) {
                 auto plan = std::make_unique<GwHostPlan>();
                 plan->inputs = {first.a->store.owner, first.w->store.owner, first.g->store.owner};
                 plan->out = out_owner;
@@ -1516,7 +1527,7 @@ private:
         outputs.clear();
 
 #if DDLA_HAS_GPU
-        if (compact_gw_) {
+        if (compact) {
             // A and B share C, and all four links share G. The two left
             // closures share one X, so there are exactly three intermediates.
             Directory left, right, h;
@@ -1525,7 +1536,7 @@ private:
                 if (spec.stage == Stage::RightCG) right = std::move(spec.dir);
                 if (spec.stage == Stage::Pair11) h = std::move(spec.dir);
             }
-            compact_gw_->plan(stores, std::move(left), std::move(right), std::move(h),
+            compact->plan(stores, std::move(left), std::move(right), std::move(h),
                               std::move(out_owner), partner != nullptr, policy == Placement::GwRows, verdict,check_spinor_,shared_row);
             run_compact();
             return;
@@ -1533,6 +1544,7 @@ private:
         if (device_) {
             std::vector<const Input*> current_inputs;
             build_gpu_plan(labels, nlabels_sz, names, patterns, interms, out_owner, out_shape, current_inputs, verdict);
+            gpu_plan_.restricted = sectors.active();
             planned(gpu_plan_.out_owner->size());
             run_gpu_plan(current_inputs, out_row, out_col, fac_add, accumulate_into_result, download, out_host, verdict);
             last_out_row_ = out_row;
@@ -1542,7 +1554,7 @@ private:
 #endif
         planned(out_owner.size());
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out);
+                    out_host, verdict, partner, other_out, sectors.active());
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1647,8 +1659,9 @@ private:
                      const OutShape& out_shape,
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
-                     const Input* partner, Native* other_out) {
+                     const Input* partner, Native* other_out, bool restricted) {
         using namespace periodic_detail;
+        const bool spinor_sectors = restricted && std::is_same_v<T, std::complex<double>>;
         const Directory empty;
 
         // Pre-transpose on-center axes (0 <-> 1) locally on CPU when axis == 1,
@@ -1687,10 +1700,10 @@ private:
         auto stage_fits = [&](Stage stage, int nop, const auto& ops, const auto& shapes, int varying) {
             // Single-density exchange has no partner, but a local rank
             // already has every operand and can use the same compute panels.
-            if (ranks_ == 1 && sector_gw_cpu() && default_panel_) return true;
+            if (ranks_ == 1 && spinor_sectors && default_panel_) return true;
             // For a single density, keep C available across local panels
             // so that short MPI batches do not repack the same tiles.
-            if (!partner && !(sector_gw_cpu() && default_panel_ && coefficient_stage(stage))) return false;
+            if (!partner && !(spinor_sectors && default_panel_ && coefficient_stage(stage))) return false;
             if (!cache_gw_host_ || !gw_cache_words_) return false;
             if (ranks_==1) return true;
             std::size_t left=gw_cache_words_, receives=0;
@@ -1790,7 +1803,7 @@ private:
             ReceivePool<T> pool;
             const auto panels=staged ? batches : 1;
             for (std::size_t b = 0; b < batches; b+=panels) {
-                run_batch_cpu(stg, nop, streams, splits, panels, varying, patterns.front().b->direct,
+                run_batch_cpu(stg, nop, streams, splits, panels, varying, spinor_sectors, patterns.front().b->direct,
                               ops, op_shapes, target, target_shape,
                               other_input, other_target, pool, transfers, retained, verdict);
             }
@@ -1816,7 +1829,7 @@ private:
             verdict.run([&] {
                 st = std::make_unique<Store>();
                 st->owner = std::move(spec.dir);
-                if (spec.stage == Stage::LeftCG || spec.stage == Stage::RightCG)
+                if (restricted && (spec.stage == Stage::LeftCG || spec.stage == Stage::RightCG))
                     images = split_gw_images(gw_stars_, st->owner);
             });
             verdict.agree();
@@ -1934,7 +1947,7 @@ private:
     template<class TargetShape>
     void run_batch_cpu(Stage stage, int nop, const std::vector<std::vector<Term>>& streams,
                        std::vector<periodic_detail::EvenSplit>& splits, std::size_t panels,
-                       int varying, const std::set<Key>& direct,
+                       int varying, bool spinor_sectors, const std::set<Key>& direct,
                        const std::array<const Store*, 3>& ops,
                        const std::array<OpShape, 3>& op_shapes,
                        Store& result, const TargetShape& out_shape,
@@ -2025,14 +2038,14 @@ private:
                 return second ? other_input->at(k) : ops[idx]->local.at(k);
             };
             // One bounded, read-only copy across all local compute panels.
-            const auto real_c=sector_gw_cpu() && coefficient_stage(stage)
+            const auto real_c=spinor_sectors && coefficient_stage(stage)
                 ? pack_real_coefficients(streams[rank_],local.end(),
                                          panels>1 ? streams[rank_].size() : splits[rank_].end(),get)
                 : RealCoefficients{};
             for (std::size_t panel=0;panel<panels;++panel) {
                 const auto begin=local.end(),end=local.advance();
                 compute_panel_cpu(stage,nop,streams[rank_],begin,end,result,out_shape,
-                                  other_target,direct,real_c,get);
+                                  other_target,direct,real_c,spinor_sectors,get);
             }
             for (auto& sign : received)
                 for (auto& [ref, tile] : sign) pool.release(std::move(tile.data));
@@ -2043,16 +2056,12 @@ private:
         return stage==Stage::LeftCG || stage==Stage::RightCG || stage==Stage::Pair11;
     }
 
-    bool sector_gw_cpu() const {
-        return cache_gw_host_ && sectors_.active() && std::is_same_v<T, std::complex<double>>;
-    }
-
     template<class TargetShape,class Get>
     void compute_panel_cpu(Stage stage,int nop,const std::vector<Term>& terms,
                            std::size_t begin,std::size_t end,Store& result,
                            const TargetShape& out_shape,Local* other_target,
                            const std::set<Key>& direct,const periodic_detail::RealCoefficients& real_c,
-                           const Get& get) const {
+                           [[maybe_unused]] bool spinor_sectors, const Get& get) const {
         using namespace periodic_detail;
         if (begin == end) return;
         std::map<Key, std::vector<const Term*>> groups;
@@ -2069,7 +2078,7 @@ private:
         // Keep the outer team active even on a short tail so OpenMP BLAS
         // does not start a full team for every small product.
 #ifdef _OPENMP
-        const bool split = sector_gw_cpu() ||
+        const bool split = spinor_sectors ||
                            tasks.size() >= static_cast<std::size_t>(omp_get_max_threads());
 #else
         const bool split = false;
@@ -2668,6 +2677,7 @@ private:
             bool streaming = false;
         };
         bool valid = false;
+        bool restricted = false; // A full EXX contraction can follow a sector-only response.
         std::vector<Pattern> labels;
         std::vector<RequestedRole> requested_roles;
         std::vector<Slot> slots;
