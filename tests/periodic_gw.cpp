@@ -308,6 +308,12 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         };
         gw.cal_Sigmas({"c","w","g"});
         check_sector(gw.Sigmas);
+        if (!gpu) {
+            if (gw.last_plan().reused) bad=1;
+            gw.cal_Sigmas({"c","w","g"});
+            if (!gw.last_plan().reused || gw.last_plan().outputs!=1) bad=1;
+            check_sector(gw.Sigmas);
+        }
 #if DDLA_HAS_GPU
         if (gpu && gw.uses_compact_gpu()) {
             const char* setting=std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT");
@@ -323,7 +329,7 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         }
         gw.set_symmetry(true,{});
         gw.cal_Sigmas({"c","w","g"});
-        if (!gw.Sigmas.empty()) bad=1;
+        if (!gw.Sigmas.empty() || (!gpu && gw.last_plan().reused)) bad=1;
         gw.set_symmetry(false,{});
         gw.cal_Sigmas({"c","w","g"});
         std::size_t restored=0;

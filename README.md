@@ -226,18 +226,27 @@ the four channels together before the time-to-frequency transform.
 
 For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build.
 
-CPU panels default to 32 terms per rank, or 128 for paired GW stages
-whose remote operands can be exchanged up front. An explicit panel
-size overrides both defaults. The planner splits each owner's
+CPU panels normally hold up to 32 terms per rank. Paired GW stages
+that exchange their operands up front use [local panels](docs/contraction-tuning.md#cpu-paired-gw)
+of 128–2048 terms. Single-rank complex exchange with active output
+sectors uses the same local sizing. An explicit panel size takes
+precedence. The planner splits each owner's
 terms as evenly as possible across panels. Equal term counts can have
 different costs when basis sizes vary. An owner with fewer terms than
 panels has some empty slices.
 
 Within a panel, one worker accumulates all contributions to a given
 output block in walk order. Different output blocks can run concurrently.
-If there are fewer output blocks than threads, the outer loop runs
-serially and BLAS can parallelize individual products. The same block
-can move to a different worker in the next panel.
+Complex PeriodicGW with active output sectors keeps the outer OpenMP
+team active even for a short panel. With one active OpenMP level this
+avoids launching a BLAS team for every small product. Other CPU panels
+with fewer output blocks than threads leave parallelism to BLAS.
+The same block can move to a different worker in the next panel.
+
+CPU PeriodicGW reuses the output and intermediate owner maps when
+the screened C, W and G directories match, including with active
+sectors. A successful `set_symmetry` invalidates the plan. Each call
+reads the current tensor values.
 
 The CPU planner deals terms round-robin over each owner's outputs.
 In Close22 each owner compares this schedule to the original walk order.
@@ -256,7 +265,7 @@ the remote blocks it needs once and computes its panels locally.
 Otherwise each sender gets an equal share of the cache and the temporary
 receive pool handles misses. The pool holds at most twice the largest
 temporary receive payload of that stage, including idle buffers. Zero
-disables retention and staging. All retained inputs expire at the stage
+disables remote retention and staging. All retained inputs expire at the stage
 boundary.
 
 CPU and compact GPU paired Close22 can form W·C once for both signs.

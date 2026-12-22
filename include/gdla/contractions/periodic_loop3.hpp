@@ -1473,7 +1473,9 @@ private:
                     first.g->store.owner, interms, out_owner);
                 policy = gw_cost_->placement;
             }
-            if (cache_gw_host_ && !sectors_.active() && !accumulate_into_result) {
+            // set_symmetry invalidates this plan. Cache the pruned directories
+            // before execution splits off any symmetry-related X images.
+            if (cache_gw_host_ && !accumulate_into_result) {
                 auto plan = std::make_unique<GwHostPlan>();
                 plan->inputs = {first.a->store.owner, first.w->store.owner, first.g->store.owner};
                 plan->out = out_owner;
@@ -1670,6 +1672,9 @@ private:
         // subset once. Bound both incoming bytes and outstanding requests
         // (including a hot sender). All ranks see the same directories.
         auto stage_fits = [&](int nop, const auto& ops, const auto& shapes, int varying) {
+            // Single-density exchange has no partner, but a local rank
+            // already has every operand and can use the same compute panels.
+            if (ranks_ == 1 && sector_gw_cpu() && default_panel_) return true;
             if (!partner || !cache_gw_host_ || !gw_cache_words_) return false;
             if (ranks_==1) return true;
             std::size_t left=gw_cache_words_, receives=0;
@@ -2013,12 +2018,17 @@ private:
         });
     }
 
+    bool sector_gw_cpu() const {
+        return cache_gw_host_ && sectors_.active() && std::is_same_v<T, std::complex<double>>;
+    }
+
     template<class TargetShape,class Get>
     void compute_panel_cpu(Stage stage,int nop,const std::vector<Term>& terms,
                            std::size_t begin,std::size_t end,Store& result,
                            const TargetShape& out_shape,Local* other_target,
                            const std::set<Key>& direct,const Get& get) const {
         using namespace periodic_detail;
+        if (begin == end) return;
         std::map<Key, std::vector<const Term*>> groups;
         for (auto i=begin;i<end;++i) groups[terms[i].out].push_back(&terms[i]);
         struct Task { Tile* first; Tile* second; std::vector<const Term*> terms; };
@@ -2029,10 +2039,12 @@ private:
             Tile* second = other_target ? &other_target->try_emplace(k, target.shape).first->second : nullptr;
             tasks.push_back({&target, second, std::move(terms)});
         }
-        // Threads split output tiles only when each thread gets one; fewer
-        // tiles run in order and let the BLAS thread each product.
+        // Irreducible spinor panels often have fewer outputs than workers.
+        // Keep the outer team active even on a short tail so OpenMP BLAS
+        // does not start a full team for every small product.
 #ifdef _OPENMP
-        const bool split = tasks.size() >= static_cast<std::size_t>(omp_get_max_threads());
+        const bool split = sector_gw_cpu() ||
+                           tasks.size() >= static_cast<std::size_t>(omp_get_max_threads());
 #else
         const bool split = false;
 #endif
