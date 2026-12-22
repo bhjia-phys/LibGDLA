@@ -348,8 +348,11 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         const bool expected_pair=(!gpu || compact) && (!pairing || std::string_view(pairing)=="1");
         if (paired!=expected_pair || gw.can_try_Sigmas_pair()!=expected_pair) bad=1;
         if (check_choices) {
-            // A pair must use a single shared Close22 schedule.
-            if (recording->calls!=int(paired)) bad=1;
+            // This fixture fits in 1 MiB. Only the panel-by-panel
+            // exchange needs the owners to agree on a shared turn.
+            const auto* budget=std::getenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
+            const bool streamed=budget && std::string_view(budget)=="0";
+            if (recording->calls!=int(paired && streamed)) bad=1;
             recording.reset();
         }
         if (paired) {
@@ -1691,6 +1694,55 @@ void streaming_panel(int rank,int ranks) {
 }
 
 }
+void check_common_gw_plan() {
+    using namespace periodic_detail;
+    if (gw_local_panel(Stage::LeftCG,2048)!=128 || gw_local_panel(Stage::Pair11,4096)!=256 ||
+        gw_local_panel(Stage::Close22,65536)!=2048 || gw_local_panel(Stage::Close21,65536)!=128 ||
+        gw_local_panel(Stage::Close12,65536)!=128)
+        throw std::runtime_error("Invalid staged GW panel width");
+    constexpr auto labels=gw_attachments();
+    constexpr std::array<Loop3Topology,4> order{Loop3Topology::Close22,Loop3Topology::Close21,
+                                                Loop3Topology::Close12,Loop3Topology::Pair11};
+    for (std::size_t i=0;i<labels.size();++i)
+        if (canonicalize(labels[i]).topology!=order[i]) throw std::runtime_error("GW closure order");
+    std::set<Stage> seen;
+    for (const auto s:gw_stages) {
+        const auto op=operands(s);
+        if (!seen.insert(s).second || op.varying<0 || op.varying>=op.count)
+            throw std::runtime_error("Invalid GW stage");
+        Term term{};
+        std::array<Directory,3> dirs;
+        for (int i=0;i<op.count;++i) dirs[i][term.input[i]]=i;
+        StageReads plan(s,[&](int i) { return &dirs[i]; });
+        for (int dest:{3,4}) {
+            int reads=0;
+            auto record=[&](int i,const Key&,int from,int to) {
+                const auto f=op.field[i];
+                if (i!=reads++ || from!=i || to!=dest || ((i==op.varying)!=(f==X || f==H || f==G)))
+                    throw std::runtime_error("Invalid GW dependency");
+            };
+            plan.visit(term,dest,record);
+            plan.visit(term,dest,record);
+            if (reads!=op.count) throw std::runtime_error("Missing GW input");
+        }
+        term.input[0][0]=1;
+        try {
+            plan.visit(term,4,[](auto&&...) {});
+            throw std::runtime_error("Stale GW input owner");
+        } catch (const std::out_of_range&) {}
+    }
+    const Cell period{5,1,1};
+    const auto a=key(0,1,{1,0,0}),b=reversed_key(a,period);
+    const auto self=key(0,0,{}),single=key(1,0,{2,0,0});
+    const Directory outputs{{a,0},{b,1},{self,1},{single,0}};
+    for (auto policy:{MirrorOrder::Translation,MirrorOrder::Balance}) {
+        std::set<Key> skipped;
+        plan_gw_mirrors(outputs,period,2,policy,skipped);
+        if (skipped.size()!=1 || skipped.count(a)+skipped.count(b)!=1)
+            throw std::runtime_error("Invalid GW mirror orbit");
+    }
+}
+
 int main(int argc,char** argv) {
     int level,rank,ranks;
     MPI_Init_thread(&argc,&argv,MPI_THREAD_MULTIPLE,&level);
@@ -1702,8 +1754,11 @@ int main(int argc,char** argv) {
             omp_set_num_threads(rank==0 ? 1 : 3);
             // Both ranks must observe the same two different choices. Reuse
             // the independent LibRI comparison after each complete solve.
-            verify<double>(rank,ranks,{2,3,1},false,3,{periodic_detail::close22_walk_order,1});
-            verify<double>(rank,ranks,{2,3,1},false,6,{4,2});
+            for (const auto* budget:{"0","1"}) {
+                setenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB",budget,1);
+                verify<double>(rank,ranks,{2,3,1},false,3,{periodic_detail::close22_walk_order,1});
+                verify<double>(rank,ranks,{2,3,1},false,6,{4,2});
+            }
             MPI_Finalize();
             return 0;
         }
@@ -1712,6 +1767,7 @@ int main(int argc,char** argv) {
         spin_halo_lifetime();
         reduced_close22_schedule();
 #endif
+        check_common_gw_plan();
         check_screening_order(rank,ranks);
         check_w_distribution(rank,ranks);
         if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }

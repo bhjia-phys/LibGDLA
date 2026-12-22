@@ -300,10 +300,10 @@ public:
                   std::size_t jobs,Input view,Output output) {
         if (!jobs) return;
         auto ops=operands(stage);
-        const bool pair=stage==Stage::Pair11,reverse=stage==Stage::Close12;
+        const bool pair=ops.reuse==Reuse::CW,reverse=stage==Stage::Close12;
         // For these two closures the W key also fixes X. Neighboring C images
         // read the same temporary in the second GEMM of a resident panel.
-        const bool share_wx=stage==Stage::Close21 || reverse;
+        const bool share_wx=ops.reuse==Reuse::WX;
         // Resolve the first GEMM's inputs once when sizing the scratch
         // panel. Its views live only until this synchronized panel ends.
         struct Product { View a,b; std::size_t offset; };
@@ -572,8 +572,7 @@ class ResidentGW {
     using Stores=std::array<const Store<T>*,5>;
     using PeerKeys=std::map<int,std::set<Key>>;
     enum Slot { Coeff, Screened, Green, Left, Right, Pair, Sigma };
-    static constexpr std::array<Stage,7> stages{Stage::LeftCG,Stage::Close22,Stage::Close21,
-        Stage::RightCG,Stage::Close12,Stage::Pair11,Stage::Close11};
+    static constexpr auto stages=gw_stages;
     static Slot output_slot(Stage s) {
         if (s==Stage::LeftCG) return Left;
         if (s==Stage::RightCG) return Right;
@@ -664,52 +663,14 @@ private:
     bool keep_real_=false;
     std::unique_ptr<Arena> arena() { return std::make_unique<Arena>(engine_.queue()); }
 
-    // Full rows provide both orientations. Choose one original owner
-    // per pair, preserving the original intermediate and output routes.
-    void plan_mirrors() {
-        const auto& outputs=owners_[Sigma];
-        // Reserve fixed work before assigning either orientation.
-        std::vector<double> load(ranks_);
-        std::vector<std::pair<Key,Key>> pairs;
-        for (const auto& [k,r]:outputs) {
-            const auto other=reversed_key(k,period_);
-            // Model irreducible row work (including Pair11) as 7/8
-            // of one closure. Only the paired closures can move.
-            load[r]+=0.875;
-            if (k==other) ++load[r];
-            if (k<other) {
-                pairs.emplace_back(k,other);
-                if (r==outputs.at(other)) ++load[r];
-            }
-        }
-        for (auto& [first,second]:pairs) {
-            const int a=outputs.at(first),b=outputs.at(second);
-            if (a==b) continue;
-            if (load[a]>load[b]) std::swap(first,second);
-            ++load[outputs.at(first)];
-        }
-        // Move a representative only if the larger load drops.
-        for (int pass=0;pass<8;++pass) {
-            bool moved=false;
-            for (auto& [first,second]:pairs) {
-                const int a=outputs.at(first),b=outputs.at(second);
-                if (load[a]>load[b]+1.) {
-                    --load[a]; ++load[b]; moved=true;
-                    std::swap(first,second);
-                }
-            }
-            if (!moved) break;
-        }
-        for (const auto& p:pairs) skipped_.insert(p.second);
-    }
-
     template<class Emit> void walk(Stage s,Emit emit) const {
+        if (output_slot(s)!=Sigma) {
+            visit_intermediate(s,owners_[Coeff],owners_[s==Stage::Pair11 ? Screened : Green],
+                               owners_[Green],period_,emit);
+            return;
+        }
         const auto src=input_slot(operands(s).field[0],s);
-        // Stage and Loop3Stage enumerate these in different orders.
-        constexpr std::array<Loop3Stage,7> stages_by_id{
-            Loop3Stage::LeftCG, Loop3Stage::RightCG, Loop3Stage::Close22,
-            Loop3Stage::Close21, Loop3Stage::Close12, Loop3Stage::Pair11, Loop3Stage::Close11};
-        visit_loop3(stages_by_id[static_cast<std::size_t>(s)], owners_[Coeff],owners_[Coeff],
+        visit_loop3(s, owners_[Coeff],owners_[Coeff],
                     owners_[Screened],owners_[Green],owners_[src],{},period_,emit);
     }
 
@@ -964,7 +925,8 @@ private:
     }
     // Index local work once, preserving the traversal (and FP64 reduction)
     // order within each slice. The key is always the intermediate tile.
-    void index_slices(Slot slot,std::vector<Slice>& parts,std::initializer_list<Stage> stages_in_slice) {
+    template<std::size_t N>
+    void index_slices(Slot slot,std::vector<Slice>& parts,const std::array<Stage,N>& stages_in_slice) {
         if (parts.empty()) return;
         std::map<Key,Slice*> lookup;
         for (auto& part:parts) for (const auto& [k,r]:part.keys) lookup.emplace(k,&part);
@@ -1165,7 +1127,7 @@ private:
             panel.clear();
         };
         local_terms(Stage::Close22,&slice,[&](const Term& t) {
-            if (inputs[Coeff]->direct.count(t.input[2])) return;
+            if (!share_wc(Stage::Close22,true,inputs[Coeff]->direct,t.input[2])) return;
             // The shared W fixes both auxiliary dimensions. After
             // transposing X, the partner AO width alone fixes the
             // remaining GEMM shapes, even across different atoms.
@@ -1319,7 +1281,7 @@ public:
                 if (check_pairs && !right_output_.empty() && close22_.empty()) {
                     // Masks are keyed by global output, independent of the
                     // worker. Return both signs before any later closure.
-                    plan_mirrors();
+                    plan_gw_mirrors(owners_[Sigma],period_,ranks_,MirrorOrder::Balance,skipped_);
                     close22_=interleave_close22(owners_[Sigma]);
                 }
                 for (const auto& [k,r]:close22_)
@@ -1341,13 +1303,17 @@ public:
                 const auto ops=operands(s);
                 const auto& dest=destination(s);
                 auto index=static_cast<std::size_t>(s);
+                std::array<Slot,3> slots{};
+                StageReads reads(s,[&](int i) {
+                    slots[i]=input_slot(ops.field[i],s);
+                    return &owners_[slots[i]];
+                });
+                auto it=dest.end();
                 walk(s,[&](const Term& t) {
-                    auto it=dest.find(t.out);
+                    if (it==dest.end() || it->first!=t.out) it=dest.find(t.out);
                     if (it==dest.end()) return;
-                    for (int i=0;i<ops.count;++i) {
-                        auto slot=input_slot(ops.field[i],s);
-                        const auto& k=t.input[i];
-                        const auto src=owners_[slot].at(k),dst=it->second;
+                    reads.visit(t,it->second,[&](int i,const Key& k,int src,int dst) {
+                        const auto slot=slots[i];
                         routes_[slot].add(k,src,dst,rank_);
                         if (slot==Screened && foldable_) {
                             // Both possible senders and the receiver must agree.
@@ -1360,7 +1326,7 @@ public:
                                 priority=std::max(priority,use);
                             }
                         }
-                    }
+                    });
                     if (it->second!=rank_ || streaming_[index]) return;
                     if (work_[index].size()==max_cached_stage_terms) {
                         std::vector<Term>().swap(work_[index]); streaming_[index]=true;
@@ -1436,9 +1402,9 @@ public:
                 merge(pairs_,true);
                 merge(shared_,true);
             }
-            index_slices(Left,left_,{Stage::LeftCG,Stage::Close22,Stage::Close21});
-            index_slices(Right,right_,{Stage::RightCG,Stage::Close12});
-            index_slices(Pair,pairs_,{Stage::Pair11,Stage::Close11});
+            index_slices(Left,left_,gw_left);
+            index_slices(Right,right_,gw_right);
+            index_slices(Pair,pairs_,gw_pair);
             if (paired) {
                 if (fits[3] && !row_waves_) {
                     shared_.resize(1);
@@ -1449,8 +1415,8 @@ public:
                     split_left(shared_);
                 }
                 if (gw_finish_slices(row_waves_,stream_both_,shared_.size()))
-                    index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22,Stage::Close21});
-                else index_slices(Left,shared_,{Stage::LeftCG,Stage::Close22});
+                    index_slices(Left,shared_,gw_left);
+                else index_slices(Left,shared_,std::array{gw_left[0],gw_left[1]});
             }
         });
         verdict.agree();
@@ -1744,7 +1710,7 @@ public:
                                prev.input[0][1]!=t.input[0][1];
                     };
                     auto skip=[&](const Term& t) {
-                        return partner && s==Stage::Close22 && !inputs[Coeff]->direct.count(t.input[2]);
+                        return share_wc(s,partner!=nullptr,inputs[Coeff]->direct,t.input[2]);
                     };
                     if (partner && s==Stage::Close22 && !streaming_[index]) {
                         // Large C terms retain the XW-first order. A single output

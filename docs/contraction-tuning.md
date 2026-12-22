@@ -38,6 +38,42 @@ work, held C and the device output budget. Output sectors restrict final keys. I
 require translations outside those sectors. Both solvers use the same
 capacity check in scalar elements, with separate host and device limits.
 
+### Where to change a contraction
+
+A GW stage describes its input fields, which input varies with the time
+sign, and which product can be reused. Edit `operands` and the three
+producer/consumer groups in
+[`periodic_products.hpp`](../include/gdla/contractions/detail/periodic_products.hpp).
+The groups define the attachment order for the host and the slice
+indices for compact GPU GW. The stage numbers also index device profiles.
+The general crossed Loop3 contraction has its own stage outside those
+seven indices.
+
+For example, both paired paths use `share_wc` for Close22. A C block
+selected for direct evaluation must stay out of the shared product on
+both paths. The CPU also checks the workspace and cost of a particular
+shape. GPU scratch limits and queue lifetimes are local to the device.
+
+In [`periodic_loop3_core.hpp`](../include/gdla/contractions/detail/periodic_loop3_core.hpp),
+`visit_intermediate` binds C, W and G to the sparse join.
+`StageReads` binds each input directory once and skips consecutive
+duplicate reads for the same destination while building transfer sets.
+All arithmetic terms still reach the product kernels. The CPU
+can retain them between batches, while compact GPU GW can combine
+them across stages and exchange a slice at a time. A shared dependency
+does not require identical message sizes or synchronization.
+`plan_gw_mirrors` selects representatives in translation order or by
+owner load. The host and downloaded device outputs use the same
+adjoint and return route. Device-only outputs bypass that route.
+
+### Assigning χ₀ work
+
+Both mixed-atom host rounds and single-atom device windows call
+`assign_chi_window` in
+[`periodic_chi_products.hpp`](../include/gdla/contractions/detail/periodic_chi_products.hpp).
+Device batches that combine restricted producers use the same
+`assign_chi_panel` rule with a payload cost to bound the exchange.
+
 For shared χ₀ X, only ranks holding the corresponding C may produce a
 panel. Symmetry images can use a representative in the same exchange,
 including one computed by another rank. With unrestricted producers the
@@ -412,9 +448,20 @@ the varying field. Each reference costs at least 4 KiB. If that bound
 fits the cache budget and neither the send nor receive bound exceeds
 32,768 requests per rank, exchange only the required remote blocks
 before evaluating local panels. With one rank the exchange is empty.
-This path uses up to 128 terms per panel by default. Other stages keep
-the 32-term default and retain blocks between exchanges. An explicit
-constructor width applies to both paths.
+For a single exchange, only the local rank's stream needs reordering.
+Close22 still accumulates each output in its original order. The
+exchange uses a sorted set of references, independent of that order,
+so owners can skip scoring different Close22 turn widths and gathering
+the scores.
+
+With all stage inputs available, the default local panel limit for
+Close21 and Close12 is 128 terms to preserve the packed W·X budget.
+Other stages take the largest per-rank term count divided by 16
+(rounded down), clamped to 128–2048 terms. This lets a worker accumulate
+several products into the same output before switching tasks.
+When the stage does not fit, the default is still 32 terms with
+retention between exchanges. An explicit constructor width applies to
+both paths.
 
 For example, with four MPI ranks per node,
 `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB=8192` allows up to 32 GiB per node

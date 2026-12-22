@@ -289,12 +289,7 @@ private:
         if (engine_.compact_gw_) engine_.compact_gw_->invalidate_plan();
 #endif
     }
-    static constexpr std::array<Pattern, 4> gw_patterns{
-        Pattern::a0b0_a2b2,
-        Pattern::a0b0_a2b1,
-        Pattern::a0b0_a1b2,
-        Pattern::a0b0_a1b1,
-    };
+    static constexpr std::array<Pattern,4> gw_patterns=periodic_detail::gw_attachments();
 
     static RoleNames gw_role_names(const std::array<std::string, 3>& suffix) noexcept {
         return gw_role_names(suffix[0], suffix[1], suffix[2]);

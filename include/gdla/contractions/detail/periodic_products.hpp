@@ -25,7 +25,42 @@ inline std::unique_ptr<Comm> duplicate_comm(MPI_Comm comm,Verdict& verdict) {
     return next;
 }
 
-enum class Stage { LeftCG, RightCG, Close22, Close21, Close12, Pair11, Close11 };
+// Preserve the seven GW profile indices. Crossed is a general Loop3
+// contraction only and never indexes a GW stage array.
+enum class Stage { LeftCG, RightCG, Close22, Close21, Close12, Pair11, Close11, CloseCrossed };
+using Loop3Stage = Stage;
+
+enum class Reuse { None, WC, WX, CW };
+struct Operands {
+    std::array<Field,3> field;
+    int count;
+    int varying; // the single operand that changes between time signs
+    Reuse reuse;
+};
+
+constexpr Operands operands(Stage stage) {
+    switch (stage) {
+    case Stage::LeftCG: case Stage::RightCG: return {{C,G,G},2,1,Reuse::None};
+    case Stage::Pair11: return {{C,W,G},3,2,Reuse::CW};
+    case Stage::Close11: return {{H,C,C},2,0,Reuse::None};
+    case Stage::Close22: return {{X,W,C},3,0,Reuse::WC};
+    case Stage::Close21: case Stage::Close12: return {{X,W,C},3,0,Reuse::WX};
+    case Stage::CloseCrossed: return {{X,X,X},2,-1,Reuse::None};
+    }
+    throw std::logic_error("Unknown periodic stage");
+}
+
+// A group owns a single intermediate through its last consumer. The
+// order also defines the public GW attachment order and the slice index.
+inline constexpr std::array<Stage,3> gw_left{Stage::LeftCG,Stage::Close22,Stage::Close21};
+inline constexpr std::array<Stage,2> gw_right{Stage::RightCG,Stage::Close12};
+inline constexpr std::array<Stage,2> gw_pair{Stage::Pair11,Stage::Close11};
+inline constexpr std::array<Stage,7> gw_stages{
+    gw_left[0],gw_left[1],gw_left[2],gw_right[0],gw_right[1],gw_pair[0],gw_pair[1]};
+
+inline bool share_wc(Stage stage, bool paired, const std::set<Key>& direct, const Key& c) {
+    return paired && operands(stage).reuse==Reuse::WC && !direct.count(c);
+}
 struct Term {
     Key out;
     std::array<Key,3> input;
