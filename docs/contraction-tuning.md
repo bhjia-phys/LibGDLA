@@ -376,9 +376,11 @@ remain consistent. A complex multiply-add counts as eight real operations.
 Actual slicing, overlapping transfers, W-X reuse and padding can change
 timings and peak memory. Check unprofiled runs before adopting weights.
 
-- **CPU** starts at 32 terms per rank per panel. A panel with fewer output
-  blocks than OpenMP threads runs the outer loop serially and can rely on
-  threaded BLAS. If many panels have too few blocks, try a larger third
+- **CPU** starts at 32 terms per rank per panel. Complex PeriodicGW with
+  active output sectors keeps the outer OpenMP team active on short
+  panels. Use one active OpenMP level with OpenMP BLAS. Other panels
+  with fewer output blocks than threads leave parallelism to BLAS.
+  If many panels have too few blocks, try a larger third
   constructor argument, e.g. `PeriodicGW<double> gw(ao, aux, 64)`.
   Compare memory and time with the default. Avoid oversubscribing cores
   when several output blocks already run in parallel.
@@ -407,6 +409,29 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   borrowed pointers before the next calculation, setup or destruction.
   Call `download_Sigmas()` before using the current host result.
   See the [device callback](../README.md#periodic-gpu-device-residency).
+
+### Real coefficients in complex CPU calculations
+
+With active output sectors, complex FP64 PeriodicGW checks the C tiles
+used by each rank after each exchange, including received tiles. When
+every entry is finite and has exactly zero imaginary part, LeftCG,
+RightCG and the first product of Pair11 can use DGEMM. The real C
+factor multiplies adjacent real and imaginary columns of G or W.
+RightCG first transposes G without conjugating it. This does not depend
+on time reversal or discard small imaginary components. Products can
+round differently from ZGEMM.
+
+The packed coefficients occupy at most 32 MiB of payload per rank,
+separate from the transfer cache. A failed check or larger payload keeps
+complex multiplication for that exchange. A RightCG transpose above
+4 MiB per worker also keeps that product complex. Packed values expire
+after the exchange, even if the next call reuses its plan.
+
+For single-density calls with default panel sizing, these three stages
+also use the [bounded exchange](#cpu-paired-gw) on multiple ranks when
+the directories fit. Count one copy of each field. This lets several
+local panels use the same packed coefficients. Smaller cache budgets
+can require repeated packing across exchanges.
 
 ### Paired periodic CPU self-energy
 
@@ -459,6 +484,8 @@ Close21 and Close12 is 128 terms to preserve the packed W·X budget.
 Other stages take the largest per-rank term count divided by 16
 (rounded down), clamped to 128–2048 terms. This lets a worker accumulate
 several products into the same output before switching tasks.
+Single-rank complex PeriodicGW with active sectors also uses local
+panels for a single density because all operands are already local.
 When the stage does not fit, the default is still 32 terms with
 retention between exchanges. An explicit constructor width applies to
 both paths.

@@ -77,6 +77,57 @@ template<class T> struct ProductScratch {
     std::optional<Key> last_w;
 };
 
+// Pack only coefficients actually read by this exchange. The source may
+// include imported tiles and may change between calls with the same plan.
+using RealCoefficients = std::map<Key,std::vector<double>>;
+template<class Get>
+RealCoefficients pack_real_coefficients(const std::vector<Term>& stream,
+                                       std::size_t begin, std::size_t end, const Get& get,
+                                       std::size_t words = (32u << 20) / sizeof(double)) {
+    RealCoefficients packed;
+    for (auto i=begin; i<end; ++i) {
+        const auto& key=stream[i].input[0];
+        auto [it,fresh]=packed.try_emplace(key);
+        if (!fresh) continue;
+        const auto& a=get(0,key);
+        const auto size=a.shape[0]*a.shape[1]*a.shape[2];
+        if (size>words) return {};
+        words-=size;
+        auto& values=it->second;
+        values.reserve(size);
+        for (std::size_t j=0; j<size; ++j) {
+            const auto z=a.ptr()[j];
+            if (std::imag(z)!=0 || !std::isfinite(std::real(z))) return {};
+            values.push_back(std::real(z));
+        }
+    }
+    return packed;
+}
+
+// A real left factor acts independently on the real and imaginary lanes
+// of every column. std::complex<double> arrays store these lanes in order.
+// For RightCG transpose G without conjugation before doubling the width.
+template<class T>
+void coefficient_product(ProductScratch<T>& scratch, const double* real,
+                         bool ta,bool tb,int m,int n,int k,
+                         const T* a,const T* b,T* out,bool add) {
+    if constexpr (std::is_same_v<T,std::complex<double>>) {
+        if (real && n<=INT_MAX/2 && (!tb || std::size_t(k)*n<=(4u<<20)/sizeof(T))) {
+            if (tb) {
+                scratch.packed.resize(std::size_t(k)*n);
+                for (int i=0;i<k;++i)
+                    for (int j=0;j<n;++j)
+                        scratch.packed[std::size_t(i)*n+j]=b[std::size_t(j)*k+i];
+                b=scratch.packed.data();
+            }
+            gemm(ta,false,m,2*n,k,real,reinterpret_cast<const double*>(b),
+                 reinterpret_cast<double*>(out),add);
+            return;
+        }
+    }
+    gemm(ta,tb,m,n,k,a,b,out,add);
+}
+
 // Near cancellation between Close22 and Close21 amplifies changes to
 // the large terms. Keep XW for C images with unusually large entries
 // relative to their central atom. All images still contribute in FP64.
@@ -175,10 +226,16 @@ void close_wx(bool reverse, const std::vector<T>& packed, const RI::Tensor<T>& c
 template<class T>
 void product(ProductScratch<T>& scratch,Stage stage,const Key& w_key,const RI::Tensor<T>& a,const RI::Tensor<T>& b,
              const RI::Tensor<T>* third,RI::Tensor<T>& out,
-             const RI::Tensor<T>* other_g=nullptr,RI::Tensor<T>* other_h=nullptr) {
+             const RI::Tensor<T>* other_g=nullptr,RI::Tensor<T>* other_h=nullptr,
+             const double* real_c=nullptr) {
     if (stage==Stage::LeftCG || stage==Stage::RightCG) {
-        gemm(false,stage==Stage::RightCG,a.shape[0]*a.shape[1],out.shape[2],a.shape[2],
-             a.ptr(),b.ptr(),out.ptr(),true);
+        coefficient_product(scratch,real_c,false,stage==Stage::RightCG,
+                            a.shape[0]*a.shape[1],out.shape[2],a.shape[2],
+                            a.ptr(),b.ptr(),out.ptr(),true);
+        if (other_g)
+            coefficient_product(scratch,real_c,false,stage==Stage::RightCG,
+                                a.shape[0]*a.shape[1],out.shape[2],a.shape[2],
+                                a.ptr(),other_g->ptr(),other_h->ptr(),true);
         return;
     }
     if (stage==Stage::Close11) {
@@ -191,7 +248,8 @@ void product(ProductScratch<T>& scratch,Stage stage,const Key& w_key,const RI::T
         // The first GEMM already stores (p,i*v). Its ordinary transpose is (i*v,p).
         const size_t u=a.shape[0],p=a.shape[1],i=a.shape[2],v=b.shape[1],s=c.shape[1];
         scratch.temporary.resize(p*i*v);
-        gemm(true,false,p*i,v,u,a.ptr(),b.ptr(),scratch.temporary.data());
+        coefficient_product(scratch,real_c,true,false,p*i,v,u,
+                            a.ptr(),b.ptr(),scratch.temporary.data(),false);
         // C^T W is sign independent. Consume it for both G fields before
         // this worker reuses scratch. Both transposes are ordinary for complex T.
         gemm(true,false,i*v,s,p,scratch.temporary.data(),c.ptr(),out.ptr(),true);
