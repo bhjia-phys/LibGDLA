@@ -1671,16 +1671,19 @@ private:
         // When the entire operand directory fits, exchange the required
         // subset once. Bound both incoming bytes and outstanding requests
         // (including a hot sender). All ranks see the same directories.
-        auto stage_fits = [&](int nop, const auto& ops, const auto& shapes, int varying) {
+        auto stage_fits = [&](Stage stage, int nop, const auto& ops, const auto& shapes, int varying) {
             // Single-density exchange has no partner, but a local rank
             // already has every operand and can use the same compute panels.
             if (ranks_ == 1 && sector_gw_cpu() && default_panel_) return true;
-            if (!partner || !cache_gw_host_ || !gw_cache_words_) return false;
+            // For a single density, keep C available across local panels
+            // so that short MPI batches do not repack the same tiles.
+            if (!partner && !(sector_gw_cpu() && default_panel_ && coefficient_stage(stage))) return false;
+            if (!cache_gw_host_ || !gw_cache_words_) return false;
             if (ranks_==1) return true;
             std::size_t left=gw_cache_words_, receives=0;
             std::vector<std::size_t> sends(ranks_);
             for (int i=0;i<nop;++i) {
-                const auto signs=1u+(i==varying);
+                const auto signs=1u+(partner && i==varying);
                 for (const auto& [k,r]:ops[i]->owner) {
                     const auto cost=std::max(std::size_t(count(shapes[i](k)))*signs,4096/sizeof(T));
                     if (cost>left) return false;
@@ -1726,7 +1729,7 @@ private:
                     if (it != target.owner.end())
                         streams[static_cast<std::size_t>(it->second)].push_back(term);
                 });
-                staged=stage_fits(nop,ops,op_shapes,varying);
+                staged=stage_fits(stg,nop,ops,op_shapes,varying);
                 std::size_t longest=0;
                 for (const auto& s:streams) longest=std::max(longest,s.size());
                 const auto width=staged && default_panel_ ? gw_local_panel(stg,longest) : panel_terms_;
@@ -2008,14 +2011,23 @@ private:
                 if (ops[idx]->owner.at(k) != rank_) return remote(second, {idx, k});
                 return second ? other_input->at(k) : ops[idx]->local.at(k);
             };
+            // One bounded, read-only copy across all local compute panels.
+            const auto real_c=sector_gw_cpu() && coefficient_stage(stage)
+                ? pack_real_coefficients(streams[rank_],local.end(),
+                                         panels>1 ? streams[rank_].size() : splits[rank_].end(),get)
+                : RealCoefficients{};
             for (std::size_t panel=0;panel<panels;++panel) {
                 const auto begin=local.end(),end=local.advance();
                 compute_panel_cpu(stage,nop,streams[rank_],begin,end,result,out_shape,
-                                  other_target,direct,get);
+                                  other_target,direct,real_c,get);
             }
             for (auto& sign : received)
                 for (auto& [ref, tile] : sign) pool.release(std::move(tile.data));
         });
+    }
+
+    static bool coefficient_stage(Stage stage) {
+        return stage==Stage::LeftCG || stage==Stage::RightCG || stage==Stage::Pair11;
     }
 
     bool sector_gw_cpu() const {
@@ -2026,7 +2038,8 @@ private:
     void compute_panel_cpu(Stage stage,int nop,const std::vector<Term>& terms,
                            std::size_t begin,std::size_t end,Store& result,
                            const TargetShape& out_shape,Local* other_target,
-                           const std::set<Key>& direct,const Get& get) const {
+                           const std::set<Key>& direct,const periodic_detail::RealCoefficients& real_c,
+                           const Get& get) const {
         using namespace periodic_detail;
         if (begin == end) return;
         std::map<Key, std::vector<const Term*>> groups;
@@ -2069,11 +2082,12 @@ private:
                                    paired_close22(scratch,get(0,t->input[0]),get(0,t->input[0],true),
                                                   get(1,t->input[1]),*third,*target,*second)) {
                             continue;
-                        } else if (second && operands(stage).reuse == Reuse::CW) {
-                            // Reuse C*W and its reorder for both G tiles.
-                            product(scratch, periodic_detail::Stage::Pair11, t->input[1],
-                                    get(0, t->input[0]), get(1, t->input[1]), third, *target,
-                                    &get(2, t->input[2], true), second);
+                        } else if (!real_c.empty() || (second && operands(stage).reuse == Reuse::CW)) {
+                            // Both signs use the same C. Pair11 also shares C*W.
+                            const int g=operands(stage).varying;
+                            product(scratch,stage,t->input[1],get(0,t->input[0]),get(1,t->input[1]),
+                                    third,*target,second ? &get(g,t->input[g],true) : nullptr,second,
+                                    real_c.empty() ? nullptr : real_c.at(t->input[0]).data());
                         } else {
                             product_loop3(scratch, stage, t->input[1], get(0, t->input[0]),
                                           get(1, t->input[1]), third, *target);

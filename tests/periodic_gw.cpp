@@ -478,6 +478,14 @@ void check_stage_cache(int rank,int ranks) {
     const bool had=std::getenv(var)!=nullptr;
     const std::string previous=had ? std::getenv(var) : "";
     const Cell period{2,3,1};
+    {
+        using GW=PeriodicGW<std::complex<double>>;
+        auto gw=rank==0 ? GW(ao,aux) : GW(ao,aux,32);
+        bool rejected=false;
+        try { gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        if (!rejected) throw std::runtime_error("Mixed automatic and explicit CPU panels accepted");
+    }
     for (const char* setting : {"-1","1"}) {
         setenv(var,rank==0 ? setting : "0",1);
         PeriodicGW<double> gw(ao,aux,1);
@@ -1700,6 +1708,36 @@ void streaming_panel(int rank,int ranks) {
 }
 
 }
+void check_real_coefficients() {
+    using namespace periodic_detail;
+    using Z=std::complex<double>;
+    RI::Tensor<Z> c({2,3,2});
+    for (int i=0;i<12;++i) c.ptr()[i]=double(i-4)/7.;
+    std::vector<Term> stream(2);
+    auto get=[&](int,const Key&) -> const auto& { return c; };
+    const auto real=pack_real_coefficients(stream,0,2,get,12);
+    if (real.size()!=1 || !pack_real_coefficients(stream,0,2,get,11).empty())
+        throw std::runtime_error("Bad real coefficient budget");
+    ProductScratch<Z> scratch;
+    for (const auto stage : {Stage::LeftCG,Stage::RightCG,Stage::Pair11}) {
+        const bool ta=stage==Stage::Pair11,tb=stage==Stage::RightCG;
+        constexpr int m=6,k=2,n=5;
+        std::vector<Z> b(k*n),out(m*n,Z(1,2)),ref=out;
+        for (int i=0;i<k*n;++i) b[i]=Z(1-i,2*i+1)/11.;
+        gemm(ta,tb,m,n,k,c.ptr(),b.data(),ref.data(),!ta);
+        coefficient_product(scratch,real.begin()->second.data(),ta,tb,m,n,k,
+                            c.ptr(),b.data(),out.data(),!ta);
+        for (int i=0;i<m*n;++i)
+            if (!(std::abs(out[i]-ref[i])<1e-13))
+                throw std::runtime_error("Real C lost a complex lane");
+    }
+    for (Z z : {Z(1,1e-100),Z(std::numeric_limits<double>::infinity(),0)}) {
+        c.ptr()[11]=z;
+        if (!pack_real_coefficients(stream,0,2,get).empty())
+            throw std::runtime_error("Invalid real coefficient shortcut");
+    }
+}
+
 void check_common_gw_plan() {
     using namespace periodic_detail;
     if (gw_local_panel(Stage::LeftCG,2048)!=128 || gw_local_panel(Stage::Pair11,4096)!=256 ||
@@ -1773,6 +1811,7 @@ int main(int argc,char** argv) {
         spin_halo_lifetime();
         reduced_close22_schedule();
 #endif
+        check_real_coefficients();
         check_common_gw_plan();
         check_screening_order(rank,ranks);
         check_w_distribution(rank,ranks);

@@ -95,7 +95,11 @@ public:
         const bool paired = can_pair && (!pair || std::string_view(pair) == "1");
         require(comm, !pair || paired || std::string_view(pair) == "0",
                 "LIBGDLA_PERIODIC_GW_PAIR must be 0 or 1");
-        std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) + 8 * int(transpose), cache_mib};
+        // An explicit width of 32 and automatic CPU panels initially have
+        // the same limit but can choose different MPI exchanges.
+        const bool automatic = !engine_.using_gpu() && engine_.default_panel_;
+        std::array<int, 2> flags{int(compact) + 2 * int(paired) + 4 * int(engine_.check_spinor_) +
+                                 8 * int(transpose) + 16 * int(automatic), cache_mib};
         auto root = flags;
         MPI_Bcast(root.data(), 2, MPI_INT, 0, comm);
         require(comm, flags == root, "Inconsistent periodic GW setup across ranks");

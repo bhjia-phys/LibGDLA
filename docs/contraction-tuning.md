@@ -410,6 +410,29 @@ timings and peak memory. Check unprofiled runs before adopting weights.
   Call `download_Sigmas()` before using the current host result.
   See the [device callback](../README.md#periodic-gpu-device-residency).
 
+### Real coefficients in complex CPU calculations
+
+With active output sectors, complex FP64 PeriodicGW checks the C tiles
+used by each rank after each exchange, including received tiles. When
+every entry is finite and has exactly zero imaginary part, LeftCG,
+RightCG and the first product of Pair11 can use DGEMM. The real C
+factor multiplies adjacent real and imaginary columns of G or W.
+RightCG first transposes G without conjugating it. This does not depend
+on time reversal or discard small imaginary components. Products can
+round differently from ZGEMM.
+
+The packed coefficients occupy at most 32 MiB of payload per rank,
+separate from the transfer cache. A failed check or larger payload keeps
+complex multiplication for that exchange. A RightCG transpose above
+4 MiB per worker also keeps that product complex. Packed values expire
+after the exchange, even if the next call reuses its plan.
+
+For single-density calls with default panel sizing, these three stages
+also use the [bounded exchange](#cpu-paired-gw) on multiple ranks when
+the directories fit. Count one copy of each field. This lets several
+local panels use the same packed coefficients. Smaller cache budgets
+can require repeated packing across exchanges.
+
 ### Paired periodic CPU self-energy
 
 For one absolute time, set C and W once and give the two G fields distinct
