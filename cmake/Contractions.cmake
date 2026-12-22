@@ -267,6 +267,12 @@ if(BUILD_TESTING)
                 set_tests_properties(periodic_gw_compact_gpu_${np} PROPERTIES
                     PROCESSORS ${np} TIMEOUT 300
                     ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
+                add_test(NAME periodic_exx_compact_gpu_${np}
+                    COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
+                            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:gdla_periodic_exx_test> ${MPIEXEC_POSTFLAGS} --gpu)
+                set_tests_properties(periodic_exx_compact_gpu_${np} PROPERTIES
+                    PROCESSORS ${np} TIMEOUT 300
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;LIBGDLA_PERIODIC_GW_COMPACT=1")
                 if(np GREATER 1)
                     add_test(NAME periodic_gw_row_gpu_${np}
                         COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" ${np}
