@@ -311,8 +311,7 @@ class PeriodicLoop3Device {
             return;
         }
 
-        const bool three_op = (stage == Loop3Stage::Pair11 || stage == Loop3Stage::Close22 ||
-                               stage == Loop3Stage::Close21 || stage == Loop3Stage::Close12);
+        const bool three_op = operands(stage).count==3;
         const bool pair = (stage == Loop3Stage::Pair11);
         const bool reverse = (stage == Loop3Stage::Close12);
         const bool share_wx = (stage == Loop3Stage::Close21 || reverse);

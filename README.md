@@ -226,7 +226,9 @@ the four channels together before the time-to-frequency transform.
 
 For real FP64, call `GW::use_atom_pairs(ao, aux)` and pass the actual positive three-component period to `set_parallel`. A non-Gamma period selects the image-resolved solver. For complex FP64, or to select the panel size, construct `gdla::contractions::PeriodicGW<T> gw(ao, aux, panel_terms)` directly and use the same public setters, suffixes and `cal_Sigmas`. Call `gw.use_gpu()` before `set_parallel` for a GPU-enabled LibDDLA build.
 
-CPU panels default to 32 terms per rank. The planner splits each owner's
+CPU panels default to 32 terms per rank, or 128 for paired GW stages
+whose remote operands can be exchanged up front. An explicit panel
+size overrides both defaults. The planner splits each owner's
 terms as evenly as possible across panels. Equal term counts can have
 different costs when basis sizes vary. An owner with fewer terms than
 panels has some empty slices.
@@ -247,12 +249,21 @@ exchange the choices before sending data. Close21 and Close12
 keep walk order to reuse packed W·X products.
 
 CPU PeriodicGW keeps remote inputs across panels within one stage.
-The default payload budget is 512 MiB per rank, divided equally among
-remote senders. Set `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` to the same
-nonnegative integer on every rank before `set_parallel`. Zero disables
-retention. Blocks that do not fit use the temporary receive pool, which
-holds at most twice the largest temporary receive payload of that stage,
-including idle buffers. All retained inputs expire at the stage boundary.
+Set `LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` to the same nonnegative integer
+on every rank before `set_parallel` (default 512 MiB per rank). When the
+paired stage fits the budget and MPI request limits, each rank fetches
+the remote blocks it needs once and computes its panels locally.
+Otherwise each sender gets an equal share of the cache and the temporary
+receive pool handles misses. The pool holds at most twice the largest
+temporary receive payload of that stage, including idle buffers. Zero
+disables retention and staging. All retained inputs expire at the stage
+boundary.
+
+CPU and compact GPU paired Close22 can form W·C once for both signs.
+Both keep the original order for unusually large C blocks to limit
+cancellation error. CPU can also [check real transpose symmetry](docs/contraction-tuning.md#cpu-paired-gw)
+and reconstruct the missing outputs on their original owners. This is
+opt-in and independent of crystal symmetry.
 
 In parallel Close21 and Close12 panels, workers can share a packed W·X
 product across output blocks. Positive and negative times have separate

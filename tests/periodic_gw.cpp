@@ -21,12 +21,19 @@ struct Choices {
 };
 thread_local std::optional<Choices> recording;
 thread_local std::optional<int> panel_sends;
+thread_local std::optional<int> panel_agreements;
 }
 
 extern "C" int MPI_Isend(const void* buf,int n,MPI_Datatype type,int to,int tag,
                          MPI_Comm comm,MPI_Request* req) {
     if (panel_sends && tag==3) ++*panel_sends;
     return PMPI_Isend(buf,n,type,to,tag,comm,req);
+}
+
+extern "C" int MPI_Allreduce(const void* send,void* recv,int n,MPI_Datatype type,
+                             MPI_Op op,MPI_Comm comm) {
+    if (panel_agreements && n==1 && type==MPI_INT && op==MPI_MAX) ++*panel_agreements;
+    return PMPI_Allreduce(send,recv,n,type,op,comm);
 }
 
 extern "C" int MPI_Allgather(const void* send,int n,MPI_Datatype type,
@@ -341,8 +348,11 @@ void verify(int rank,int ranks,Cell period,bool gpu,std::size_t panel=7,
         const bool expected_pair=(!gpu || compact) && (!pairing || std::string_view(pairing)=="1");
         if (paired!=expected_pair || gw.can_try_Sigmas_pair()!=expected_pair) bad=1;
         if (check_choices) {
-            // A pair must use a single shared Close22 schedule.
-            if (recording->calls!=int(paired)) bad=1;
+            // This fixture fits in 1 MiB. Only the panel-by-panel
+            // exchange needs the owners to agree on a shared turn.
+            const auto* budget=std::getenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB");
+            const bool streamed=budget && std::string_view(budget)=="0";
+            if (recording->calls!=int(paired && streamed)) bad=1;
             recording.reset();
         }
         if (paired) {
@@ -495,6 +505,98 @@ void check_stage_cache(int rank,int ranks) {
     if (baseline!=cached || after<=0 || after>=before)
         throw std::runtime_error("Periodic GW stage cache changed outputs or failed to reduce traffic");
     if (!rank) std::cout<<"CPU panel sends "<<before<<" -> "<<after<<std::endl;
+}
+
+// One term per panel forces many exchanges when the cache is disabled.
+// Use exact binary inputs so both signs have a deterministic transpose.
+void check_paired_cpu(int rank,int ranks) {
+    using Native=PeriodicGW<>::Native;
+    const char* pairing=std::getenv("LIBGDLA_PERIODIC_GW_PAIR");
+    if (pairing && std::string_view(pairing)=="0") return;
+    struct Setting {
+        const char* name;
+        std::optional<std::string> saved;
+        explicit Setting(const char* key):name(key) {
+            if (auto value=std::getenv(name)) saved=value;
+        }
+        void set(const char* value) const { setenv(name,value,1); }
+        ~Setting() { if (saved) set(saved->c_str()); else unsetenv(name); }
+    };
+    Setting cache("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB"),sym("LIBGDLA_PERIODIC_GW_CPU_TRANSPOSE");
+    const Cell period{5,1,1};
+    for (auto option:{"bad","1"}) {
+        if (ranks==1 && std::string_view(option)=="1") continue;
+        bool rejected=false;
+        sym.set(rank ? "0" : option);
+        PeriodicGW<> gw({{0,2}},{{0,2}},1);
+        try { gw.set_parallel(MPI_COMM_WORLD,{{0,{}}},lattice,period); }
+        catch (const std::exception&) { rejected=true; }
+        if (!rejected) throw std::runtime_error("CPU transpose option not checked collectively");
+    }
+    auto field=[&](double scale,bool broken=false) {
+        Native data;
+        for (int r=rank;r<5;r+=ranks) {
+            RI::Tensor<double> t({2,2});
+            for (int i=0;i<2;++i) for (int j=0;j<2;++j)
+                t.ptr()[i*2+j]=scale*(1+i+j+(i-j)*(r<=2 ? r : r-5));
+            if (broken && r==1) t.ptr()[0]+=.25;
+            data[0][{0,{r,0,0}}]=std::move(t);
+        }
+        return data;
+    };
+    Native c;
+    for (int r=rank;r<5;r+=ranks) {
+        RI::Tensor<double> t({2,2,2});
+        for (int i=0;i<8;++i) t.ptr()[i]=(i+1)*(r==0 ? 32. : .25);
+        c[0][{0,{r,0,0}}]=std::move(t);
+    }
+    PeriodicGW<> plain({{0,2}},{{0,2}},1),staged({{0,2}},{{0,2}},1),checked({{0,2}},{{0,2}},1);
+    auto setup=[&](auto& gw,const char* budget,const char* transpose) {
+        cache.set(budget); sym.set(transpose);
+        gw.set_parallel(MPI_COMM_WORLD,{{0,{}}},lattice,period);
+        gw.set_Cs(c,0);
+    };
+    setup(plain,"0","0"); setup(staged,"1","0"); setup(checked,"1","1");
+    using Result=std::array<Native,2>;
+    auto run=[&](auto& gw,int pass,Result& result) {
+        gw.set_Ws(field(.125,pass==1),0);
+        gw.set_Gs(field(.5,pass==2),0,"p");
+        gw.set_Gs(field(-.25,pass==3),0,"m");
+        panel_agreements=0;
+        if (!gw.try_cal_Sigmas_pair("","",{"p","m"},result))
+            throw std::runtime_error("CPU pair declined");
+        int count=*panel_agreements;
+        panel_agreements.reset();
+        return count;
+    };
+    auto compare=[](const Result& a,const Result& b) {
+        for (int sign:{0,1}) {
+            if (a[sign].size()!=b[sign].size()) throw std::runtime_error("CPU GW owner changed");
+            for (auto& [atom,row]:a[sign]) {
+                const auto& other=b[sign].at(atom);
+                if (row.size()!=other.size()) throw std::runtime_error("CPU GW missing outputs");
+                for (auto& [br,t]:row) {
+                    const auto& x=other.at(br);
+                    for (int i=0;i<4;++i) if (t.ptr()[i]!=x.ptr()[i])
+                        throw std::runtime_error("Incorrect paired CPU GW tile");
+                }
+            }
+        }
+    };
+    for (int pass=0;pass<5;++pass) {
+        Result full,actual;
+        const int before=run(plain,pass,full);
+        if (!pass) {
+            const int after=run(staged,pass,actual);
+            if (after>=before) throw std::runtime_error("No reduction in CPU GW agreements");
+            compare(full,actual);
+            if (!rank) std::cout<<"CPU paired agreements "<<before<<" -> "<<after<<std::endl;
+        }
+        run(checked,pass,actual);
+        if (checked.restored_sigma_blocks()!=((pass==0 || pass==4) ? 2u : 0u))
+            throw std::runtime_error("Incorrect paired CPU transpose dispatch");
+        compare(full,actual);
+    }
 }
 
 // Check term order exactly in interleave_order(). With a single OpenMP
@@ -1592,6 +1694,55 @@ void streaming_panel(int rank,int ranks) {
 }
 
 }
+void check_common_gw_plan() {
+    using namespace periodic_detail;
+    if (gw_local_panel(Stage::LeftCG,2048)!=128 || gw_local_panel(Stage::Pair11,4096)!=256 ||
+        gw_local_panel(Stage::Close22,65536)!=2048 || gw_local_panel(Stage::Close21,65536)!=128 ||
+        gw_local_panel(Stage::Close12,65536)!=128)
+        throw std::runtime_error("Invalid staged GW panel width");
+    constexpr auto labels=gw_attachments();
+    constexpr std::array<Loop3Topology,4> order{Loop3Topology::Close22,Loop3Topology::Close21,
+                                                Loop3Topology::Close12,Loop3Topology::Pair11};
+    for (std::size_t i=0;i<labels.size();++i)
+        if (canonicalize(labels[i]).topology!=order[i]) throw std::runtime_error("GW closure order");
+    std::set<Stage> seen;
+    for (const auto s:gw_stages) {
+        const auto op=operands(s);
+        if (!seen.insert(s).second || op.varying<0 || op.varying>=op.count)
+            throw std::runtime_error("Invalid GW stage");
+        Term term{};
+        std::array<Directory,3> dirs;
+        for (int i=0;i<op.count;++i) dirs[i][term.input[i]]=i;
+        StageReads plan(s,[&](int i) { return &dirs[i]; });
+        for (int dest:{3,4}) {
+            int reads=0;
+            auto record=[&](int i,const Key&,int from,int to) {
+                const auto f=op.field[i];
+                if (i!=reads++ || from!=i || to!=dest || ((i==op.varying)!=(f==X || f==H || f==G)))
+                    throw std::runtime_error("Invalid GW dependency");
+            };
+            plan.visit(term,dest,record);
+            plan.visit(term,dest,record);
+            if (reads!=op.count) throw std::runtime_error("Missing GW input");
+        }
+        term.input[0][0]=1;
+        try {
+            plan.visit(term,4,[](auto&&...) {});
+            throw std::runtime_error("Stale GW input owner");
+        } catch (const std::out_of_range&) {}
+    }
+    const Cell period{5,1,1};
+    const auto a=key(0,1,{1,0,0}),b=reversed_key(a,period);
+    const auto self=key(0,0,{}),single=key(1,0,{2,0,0});
+    const Directory outputs{{a,0},{b,1},{self,1},{single,0}};
+    for (auto policy:{MirrorOrder::Translation,MirrorOrder::Balance}) {
+        std::set<Key> skipped;
+        plan_gw_mirrors(outputs,period,2,policy,skipped);
+        if (skipped.size()!=1 || skipped.count(a)+skipped.count(b)!=1)
+            throw std::runtime_error("Invalid GW mirror orbit");
+    }
+}
+
 int main(int argc,char** argv) {
     int level,rank,ranks;
     MPI_Init_thread(&argc,&argv,MPI_THREAD_MULTIPLE,&level);
@@ -1603,8 +1754,11 @@ int main(int argc,char** argv) {
             omp_set_num_threads(rank==0 ? 1 : 3);
             // Both ranks must observe the same two different choices. Reuse
             // the independent LibRI comparison after each complete solve.
-            verify<double>(rank,ranks,{2,3,1},false,3,{periodic_detail::close22_walk_order,1});
-            verify<double>(rank,ranks,{2,3,1},false,6,{4,2});
+            for (const auto* budget:{"0","1"}) {
+                setenv("LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB",budget,1);
+                verify<double>(rank,ranks,{2,3,1},false,3,{periodic_detail::close22_walk_order,1});
+                verify<double>(rank,ranks,{2,3,1},false,6,{4,2});
+            }
             MPI_Finalize();
             return 0;
         }
@@ -1613,6 +1767,7 @@ int main(int argc,char** argv) {
         spin_halo_lifetime();
         reduced_close22_schedule();
 #endif
+        check_common_gw_plan();
         check_screening_order(rank,ranks);
         check_w_distribution(rank,ranks);
         if (!rank) { check_gw_cost(); row_placement(); even_split(); interleave_order(); close22_schedule(); receive_pool(); }
@@ -1625,6 +1780,7 @@ int main(int argc,char** argv) {
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
         if (!gpu) {
             check_stage_cache(rank,ranks);
+            check_paired_cpu(rank,ranks);
             verify<double>(rank,ranks,{2,1,1},gpu); verify<std::complex<double>>(rank,ranks,{2,1,1},gpu);
             for (Cell period : {Cell{2,3,1},Cell{2,1,1}}) {
                 schedule_invariance<double>(rank,ranks,period);
