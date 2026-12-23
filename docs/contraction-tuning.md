@@ -412,14 +412,14 @@ timings and peak memory. Check unprofiled runs before adopting weights.
 
 ### Real coefficients in complex CPU calculations
 
-With active output sectors, complex FP64 PeriodicGW checks the C tiles
-used by each rank after each exchange, including received tiles. When
-every entry is finite and has exactly zero imaginary part, LeftCG,
-RightCG and the first product of Pair11 can use DGEMM. The real C
-factor multiplies adjacent real and imaginary columns of G or W.
-RightCG first transposes G without conjugating it. This does not depend
-on time reversal or discard small imaginary components. Products can
-round differently from ZGEMM.
+With active output sectors or a single density, complex FP64 PeriodicGW
+checks the C tiles used by each rank after each exchange, including
+received tiles. When every entry is finite and has exactly zero
+imaginary part, LeftCG, RightCG and the first product of Pair11 can use
+DGEMM. The real C factor multiplies adjacent real and imaginary columns
+of G or W. RightCG first transposes G without conjugating it. This does
+not depend on time reversal or discard small imaginary components.
+Products can round differently from ZGEMM.
 
 The packed coefficients occupy at most 32 MiB of payload per rank,
 separate from the transfer cache. A failed check or larger payload keeps
@@ -427,11 +427,10 @@ complex multiplication for that exchange. A RightCG transpose above
 4 MiB per worker also keeps that product complex. Packed values expire
 after the exchange, even if the next call reuses its plan.
 
-For single-density calls with default panel sizing, these three stages
-also use the [bounded exchange](#cpu-paired-gw) on multiple ranks when
-the directories fit. Count one copy of each field. This lets several
-local panels use the same packed coefficients. Smaller cache budgets
-can require repeated packing across exchanges.
+For single-density calls with default panel sizing, several local panels
+use the same packed coefficients. A stage that needs more than one
+[bounded exchange](#cpu-single-density-exchange) packs them again after
+each one.
 
 ### Paired periodic CPU self-energy
 
@@ -484,8 +483,6 @@ Close21 and Close12 is 128 terms to preserve the packed W·X budget.
 Other stages take the largest per-rank term count divided by 16
 (rounded down), clamped to 128–2048 terms. This lets a worker accumulate
 several products into the same output before switching tasks.
-Single-rank complex PeriodicGW with active sectors also uses local
-panels for a single density because all operands are already local.
 When the stage does not fit, the default is still 32 terms with
 retention between exchanges. An explicit constructor width applies to
 both paths.
@@ -514,6 +511,26 @@ representative and returns its transpose to the original owner.
 Self-mirrors are evaluated directly. `restored_sigma_blocks()` reports
 the global count per sign. Check numerical agreement and timings on
 representative inputs before enabling this option in production.
+
+#### CPU single-density exchange
+
+A call with one density, such as `cal_Sigmas()` for exchange, uses the
+same local panel limits for real and complex data, with or without output
+sectors. The outer OpenMP team stays active when a panel has fewer
+outputs than workers. With one rank there is nothing to exchange.
+
+On several ranks each stage takes the smallest power-of-two number of
+exchanges for which every rank meets the cache budget and the
+32,768-request bounds. The planner counts only the remote blocks that a
+rank reads, again at 4 KiB or more each. Each exchange covers consecutive
+terms of the walk. When Close22 needs more than one exchange, it first
+sorts them by the lattice cell of X, because each W reads nearly all of X.
+Receive buffers are freed before the next exchange, so they stay within
+`LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB` per rank (default 512). A larger
+budget reduces repeated transfers. If even one local panel per exchange
+exceeds the budget, or the budget is 0, the stage keeps 32-term panels
+with one exchange each. An explicit constructor width also keeps the
+panel-by-panel exchange.
 
 ## Gamma polarizability on GPUs
 

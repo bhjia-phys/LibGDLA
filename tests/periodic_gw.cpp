@@ -521,6 +521,65 @@ void check_stage_cache(int rank,int ranks) {
     if (!rank) std::cout<<"CPU panel sends "<<before<<" -> "<<after<<std::endl;
 }
 
+// A single density on the automatic CPU panels, as for exchange. Compare
+// short panels, several bounded exchanges and one exchange per stage to an
+// explicit panel width.
+template<class T>
+void check_single_density_panels(int rank,int ranks,bool real_c) {
+    constexpr const char* var="LIBGDLA_PERIODIC_GW_CPU_CACHE_MIB";
+    const bool had=std::getenv(var)!=nullptr;
+    const std::string previous=had ? std::getenv(var) : "";
+    // Large enough to exceed 1 MiB of remote blocks per rank on two ranks.
+    const Cell period{12,6,1};
+    auto run=[&](bool automatic,const char* setting,int& sends) {
+        setenv(var,setting,1);
+        auto gw=automatic ? PeriodicGW<T>(ao,aux) : PeriodicGW<T>(ao,aux,32);
+        gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+        auto c=fixture<T>(0,rank,ranks,period,true);
+        if (real_c) for (auto& [a,row]:c) for (auto& [br,t]:row) for (auto& z:*t.data) z=std::real(z);
+        gw.set_Cs(c,0.);
+        gw.set_Ws(fixture<T>(1,rank,ranks,period,true),0.);
+        gw.set_Gs(fixture<T>(2,rank,ranks,period,true),0.);
+        panel_sends=0;
+        gw.cal_Sigmas();
+        sends=*panel_sends;
+        panel_sends.reset();
+        MPI_Allreduce(MPI_IN_PLACE,&sends,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
+        return std::move(gw.Sigmas);
+    };
+    int explicit_sends;
+    std::array<int,3> sends;
+    const auto reference=run(false,"0",explicit_sends);
+    double error=0;
+    int bad=0;
+    const std::array<const char*,3> budgets{"0","1","64"};
+    for (int i=0;i<3;++i) {
+        const auto result=run(true,budgets[i],sends[i]);
+        if (result.size()!=reference.size()) bad=1;
+        for (const auto& [a,row]:reference) {
+            if (!result.count(a) || result.at(a).size()!=row.size()) { bad=1; continue; }
+            for (const auto& [br,t]:row) {
+                if (!result.at(a).count(br)) { bad=1; continue; }
+                const auto& other=result.at(a).at(br);
+                for (std::size_t i=0;i<t.data->size();++i) {
+                    const double d=std::abs(other.ptr()[i]-t.ptr()[i]);
+                    if (!std::isfinite(d)) bad=1;
+                    error=std::max(error,d);
+                }
+            }
+        }
+    }
+    if (had) setenv(var,previous.c_str(),1);
+    else unsetenv(var);
+    if (ranks>1 ? sends[0]!=explicit_sends || sends[1]>=sends[0] || sends[2]>=sends[1] || sends[2]<=0
+                : sends[2]!=0) bad=1;
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"CPU single density scalar_bytes="<<sizeof(T)<<" real_c="<<real_c<<" sends "<<sends[0]
+                        <<" -> "<<sends[1]<<" -> "<<sends[2]<<" max_abs="<<error<<" bad="<<bad<<std::endl;
+    if (bad || !(error<=1.e-11)) throw std::runtime_error("Incorrect CPU panels for a single density");
+}
+
 // One term per panel forces many exchanges when the cache is disabled.
 // Use exact binary inputs so both signs have a deterministic transpose.
 void check_paired_cpu(int rank,int ranks) {
@@ -1900,6 +1959,9 @@ int main(int argc,char** argv) {
         mesh8(rank,ranks,gpu); wrapped_attachment(rank,ranks,gpu);
         if (!gpu) {
             check_stage_cache(rank,ranks);
+            check_single_density_panels<double>(rank,ranks,true);
+            check_single_density_panels<std::complex<double>>(rank,ranks,false);
+            check_single_density_panels<std::complex<double>>(rank,ranks,true);
             check_paired_cpu(rank,ranks);
             verify<double>(rank,ranks,{2,1,1},gpu); verify<std::complex<double>>(rank,ranks,{2,1,1},gpu);
             for (Cell period : {Cell{2,3,1},Cell{2,1,1}}) {
