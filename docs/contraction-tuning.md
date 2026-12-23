@@ -834,7 +834,7 @@ slice and reuse checks.
 
 For these two passes, strictly real C may stay in FP64 on the device
 between calls. Pair11 and shared Close22 read it directly. Packed C×G
-fills only the real lanes of its zeroed coefficient panel. Complex
+multiplies it by the interleaved lanes of G in one real GEMM. Complex
 closures expand one atom row at a time and reuse it across batches.
 `compact_profile().resident_real_words` counts local plus imported
 FP64 coefficients. A changed route restores the original complex
@@ -847,6 +847,37 @@ on multi-rank paired compact GPU row plans outside the two-pass case.
 This option does not classify C. It requires the complex FP64 backend,
 the real-product kernels and the existing dimension checks. Test the
 peak during packing and on route changes as well as steady-state use.
+
+### Real C and W with a complex density
+
+Exchange has one density and a real screened Coulomb matrix. If C and W
+of a complex FP64 `PeriodicGW` or `PeriodicEXX` are exactly real on every
+rank, the compact GPU path keeps both in FP64 and runs every product as a
+real GEMM. This is the default. The check runs when C and W are set. It
+applies to a call with one density, one C for both centers, no crystal
+symmetry stars and native GPU kernels. Paired calls keep the path above.
+
+A complex matrix enters a real GEMM as twice as many real columns when
+its free index is stored last, since the real and imaginary parts are
+then neighbours: `[Re X, Im X] = C [Re G, Im G]`. The solver stores the
+tiles that way instead of packing every GEMM:
+
+- C keeps its original order and one with the AO indices swapped. C and W
+  are converted in place, tile by tile through a panel of at most 64 MiB
+  or one tile. The two FP64 orders of C take the space of its complex
+  values, so this adds no lasting device memory.
+- C×G writes X with the free AO last. This is part of the copy out of the
+  packed panel. Pair11 output is transposed once per tile.
+- C×W and W×C are real by real. Close22 forms W×C before it meets X,
+  except for large C tiles, which keep the X×W order.
+- The closures except Close12 add to transposed Sigma tiles. The tiles
+  are turned in place before and after Close12 and at the end.
+
+Products with one real factor take half the FLOP of a complex GEMM and
+products of C and W a quarter. `compact_profile().real_cw` tells whether
+the last call used this path. Set `LIBGDLA_PERIODIC_REAL_CW=0` before
+supplying C and W to keep complex products; one rank is enough. Another
+contraction that reads the same inputs restores their complex values.
 
 For equal-length rows with at least one rank per atom, the smallest
 rank group determines how many tiles a rank must hold even with uniform

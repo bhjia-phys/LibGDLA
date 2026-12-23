@@ -1499,6 +1499,74 @@ void checked_real_products(int rank,int ranks) {
     }
 }
 
+// One complex G with real C and W, as for exchange with a complex density.
+// Compare the real products to LibRI. An imaginary part in W must veto them
+// although C is still held in FP64, and so must the option on a single rank.
+void real_single_density(int rank,int ranks,Cell period,const Basis& sizes,std::size_t panel,bool dense) {
+    using Z=std::complex<double>;
+    constexpr const char* option="LIBGDLA_PERIODIC_REAL_CW";
+    const char* old=std::getenv(option);
+    const bool had=old!=nullptr;
+    const std::string saved=old ? old : "";
+    auto field=[&](int f,int r,int n) {
+        auto x=fixture<Z>(f,r,n,period,n>1,dense,sizes,true);
+        if (f!=2) for (auto& [a,row]:x) for (auto& [br,t]:row) for (auto& z:*t.data) z=z.real();
+        return x;
+    };
+    const Cell origin{};
+    auto spoil=[&](Input<Z>& w,int r) { if (!r) w.at(3).at({3,origin}).ptr()[0]+=Z(0.,.125); };
+    periodic_detail::OutputSectors::Map sectors;
+    for (auto [a,p]:sizes) for (auto [b,q]:sizes) if (a<=b) sectors[{a,b}].insert({{0,0,0},{1,0,0}});
+    PeriodicGW<Z> gw(sizes,aux,panel);
+    gw.use_gpu();
+    gw.prefer_compact_gpu();
+    gw.set_parallel(MPI_COMM_WORLD,positions,lattice,period);
+    unsetenv(option);
+    gw.set_Cs(field(0,rank,ranks),.15);
+    gw.set_Gs(field(2,rank,ranks),.15);
+    double error=0;
+    int bad=0;
+    for (int pass=0;pass<5;++pass) {
+        const bool mixed=pass==1,veto=pass==3;
+        if (pass==4) gw.set_symmetry(true,sectors);
+        if (veto && !rank) setenv(option,"0",1);
+        if (pass>2) gw.set_Cs(field(0,rank,ranks),.15);
+        auto w=field(1,rank,ranks);
+        if (mixed) spoil(w,rank);
+        gw.set_Ws(w,.15);
+        unsetenv(option);
+        gw.cal_Sigmas();
+        if (gw.compact_profile().real_cw!=(!mixed && !veto)) bad=1;
+        RI::GW<int,int,3,Z> original;
+        original.set_parallel(MPI_COMM_SELF,positions,lattice,period);
+        original.set_symmetry(false,{});
+        auto full=field(1,0,1);
+        if (mixed) spoil(full,0);
+        original.set_Cs(field(0,0,1),.15); original.set_Ws(full,.15); original.set_Gs(field(2,0,1),.15);
+        original.cal_Sigmas();
+        unsigned long long found=0,expected=0;
+        for (const auto& [a,row]:gw.Sigmas) for (const auto& [br,t]:row) {
+            ++found;
+            const auto& ref=original.Sigmas.at(a).at(br);
+            for (std::size_t i=0;i<t.data->size();++i) {
+                const double d=std::abs(t.ptr()[i]-ref.ptr()[i]);
+                if (!std::isfinite(d)) bad=1;
+                error=std::max(error,d);
+            }
+        }
+        for (const auto& [a,row]:original.Sigmas) for (const auto& [br,t]:row)
+            expected+=pass<4 || (a<=br.first && !br.second[1] && (!br.second[0] ||
+                periodic_detail::displacement(br.second,{},{1,0,0},period)==origin));
+        MPI_Allreduce(MPI_IN_PLACE,&found,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        if (found!=expected) bad=1;
+    }
+    if (had) setenv(option,saved.c_str(),1);
+    MPI_Allreduce(MPI_IN_PLACE,&bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+    if (!rank) std::cout<<"Real C and W, complex G: panel="<<panel<<" max_abs="<<error<<" bad="<<bad<<std::endl;
+    if (bad || !(error<=1.e-10)) throw std::runtime_error("Incorrect real products for a complex density");
+}
+
 // Compare the sector-only fast path to the same solver with the option
 // disabled. One dissenting rank or a nonzero imaginary part must veto it.
 void sector_real_products(int rank,int ranks) {
@@ -1651,37 +1719,44 @@ void checked_spinor_pair(int rank,int ranks) {
 #endif
 
 // On one rank, 1025^2 terms exceed the compact planner's 2^20 term cap.
+// A complex G keeps real C and W in FP64 on the compact path.
+template<class T>
 void streaming_panel(int rank,int ranks) {
+    constexpr bool real=std::is_same_v<T,double>;
+    T density=1.;
+    if constexpr (!real) density={1.,-2.};
     const char* mode=std::getenv("LIBGDLA_PERIODIC_GW_COMPACT");
     const int cells=mode && std::string_view(mode)=="1" ? 1025 : 257;
-    PeriodicGW<> gw({{0,1}},{{0,1}},256);
+    PeriodicGW<T> gw({{0,1}},{{0,1}},256);
     gw.use_device_residency();
     gw.set_parallel(MPI_COMM_WORLD,{{0,{}}},lattice,{cells,1,1});
-    Native c,w,g;
+    Input<T> c,w,g;
     for (int i=rank;i<cells;i+=ranks) {
         auto key=std::make_pair(0,Cell{i,0,0});
-        RI::Tensor<double> coeff({1,1,1}), scalar({1,1});
+        RI::Tensor<T> coeff({1,1,1}), scalar({1,1}), value({1,1});
         // Leave one large image on the original XW path, including in
         // streamed plans. The other images share WC across signs.
         coeff.ptr()[0]=i==0 ? 32. : 1.;
         scalar.ptr()[0]=1.;
-        c[0][key]=coeff; w[0][key]=scalar; g[0][key]=scalar;
+        value.ptr()[0]=density;
+        c[0][key]=coeff; w[0][key]=scalar; g[0][key]=value;
     }
     gw.set_Cs(c,0); gw.set_Ws(w,0); gw.set_Gs(g,0);
     gw.cal_Sigmas();
 #if DDLA_HAS_GPU
-    if (gw.uses_compact_gpu() && !gw.compact_profile().streamed) MPI_Abort(MPI_COMM_WORLD,5);
+    if (gw.uses_compact_gpu() && (!gw.compact_profile().streamed ||
+        gw.compact_profile().real_cw==real)) MPI_Abort(MPI_COMM_WORLD,5);
 #endif
     int blocks=0;
     double error=0;
     for (auto& row:gw.Sigmas) for (auto& entry:row.second) {
         ++blocks;
-        error=std::max(error,std::abs(entry.second.ptr()[0]-4.*(cells+31)*(cells+31)));
+        error=std::max(error,std::abs(entry.second.ptr()[0]-4.*(cells+31)*(cells+31)*density));
     }
     MPI_Allreduce(MPI_IN_PLACE,&blocks,1,MPI_INT,MPI_SUM,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&error,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
     if (blocks!=cells || error!=0) MPI_Abort(MPI_COMM_WORLD,5);
-    if (gw.can_try_Sigmas_pair()) {
+    if constexpr (real) if (gw.can_try_Sigmas_pair()) {
         // An odd X count exercises the panel tail in a streamed traversal.
         // Keep the two signs distinguishable.
         Native other;
@@ -1832,7 +1907,7 @@ int main(int argc,char** argv) {
                 schedule_invariance<std::complex<double>>(rank,ranks,period);
             }
         }
-        if (gpu && ranks==1) streaming_panel(rank,ranks);
+        if (gpu && ranks==1) { streaming_panel<double>(rank,ranks); streaming_panel<std::complex<double>>(rank,ranks); }
 #if DDLA_HAS_GPU
         if (gpu && (ranks==2 || ranks==4) && std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT") &&
             std::string_view(std::getenv("LIBGDLA_PERIODIC_GW_LAYOUT"))=="row" &&
@@ -1844,6 +1919,16 @@ int main(int argc,char** argv) {
             checked_spinor_pair(rank,ranks);
             checked_real_products(rank,ranks);
             sector_real_products(rank,ranks);
+        }
+#endif
+#if DDLA_HAS_GPU
+        const char* compact=std::getenv("LIBGDLA_PERIODIC_GW_COMPACT");
+        if (gpu && GDLA_HAS_CHI0_KERNELS && !(compact && std::string_view(compact)=="0")) {
+            const Basis wide{{3,5},{8,4}};
+            // Sparse sums and short panels, then the packed C*G panels.
+            real_single_density(rank,ranks,{2,3,1},ao,7,false);
+            real_single_density(rank,ranks,{4,2,1},wide,5,true);
+            real_single_density(rank,ranks,{7,3,1},wide,256,true);
         }
 #endif
         // Unequal AO/aux dimensions and 21 translations exercise both panel

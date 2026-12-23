@@ -77,6 +77,7 @@ class PeriodicLoop3 {
         bool padded = false;
         bool real=false,adjoint=false;  // Checked after folding and screening.
         bool sector_real=false;         // Consumed only while output sectors are active.
+        bool exact_real=false;          // Complex C or W without any imaginary part.
         std::function<RI::Shape_Vector(const Key&)> shape_fn;
 #if DDLA_HAS_GPU
         std::unique_ptr<periodic_detail::Loop3Arena<T>> device;
@@ -708,6 +709,14 @@ private:
                 }
                 compact_gw_->classify_coeff(*input->device, input->store, verdict);
             }
+            // A complex density is often contracted with real C and W.
+            // Set LIBGDLA_PERIODIC_REAL_CW=0 to keep the complex products.
+            if (compact_gw_ && std::is_same_v<T,std::complex<double>> && (role==Link::a || role==Link::a0b0)) {
+                const char* mode=std::getenv("LIBGDLA_PERIODIC_REAL_CW");
+                int real=!(mode && std::string_view(mode)=="0") && finite_real(input->store);
+                MPI_Allreduce(MPI_IN_PLACE,&real,1,MPI_INT,MPI_MIN,comm_->value);
+                input->exact_real=real!=0;
+            }
             input->store.local.clear();
         }
 #endif
@@ -1157,7 +1166,8 @@ private:
                                           partner ? partner->device.get() : nullptr,mirrors,
                                           partner && gw.a==gw.b &&
                                               (gw.a->real || (sectors.active() && gw.a->sector_real)),
-                                          partner && check_spinor_ && gw.w->adjoint);
+                                          partner && check_spinor_ && gw.w->adjoint,
+                                          gw.a==gw.b && gw.a->exact_real && gw.w->exact_real);
             auto first = compact->take_result();
             if (download) {
                 Native result;
@@ -1186,6 +1196,13 @@ private:
                 return;
             }
         } else if (device_) {
+            // Compact calls may have left C or W in FP64.
+            verdict.run([&] {
+                for (const auto& p : patterns)
+                    for (const auto* input : {p.a, p.b, p.w, p.g})
+                        ResidentGW<T>::restore_complex(*input->device);
+            });
+            verdict.agree();
             std::vector<const Input*> current_inputs;
             std::vector<std::uint64_t> req_ids;
             int matched = 0;
