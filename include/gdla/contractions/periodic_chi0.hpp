@@ -490,7 +490,7 @@ private:
                         shape.atom=atom;
                         shape.version=c_input.version;
                         blas_->erase_coefficient(site.coeff_key());
-                        cached_left_bytes_-=site.left.size()*sizeof(T);
+                        cached_left_bytes_-=site_left_bytes(site);
                         cached_right_bytes_-=site.right.size()*sizeof(T);
                         site=std::move(shape);
                         left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
@@ -522,10 +522,10 @@ private:
                             if (old!=cached_sites_.end()) {
                                 if (!old->second.left.empty() || old->second.on_device)
                                     blas_->erase_coefficient(old->second.coeff_key());
-                                cached_left_bytes_-=old->second.left.size()*sizeof(T);
+                                cached_left_bytes_-=site_left_bytes(old->second);
                                 cached_right_bytes_-=old->second.right.size()*sizeof(T);
                             }
-                            cached_left_bytes_+=site.left.size()*sizeof(T);
+                            cached_left_bytes_+=site_left_bytes(site);
                             cached_right_bytes_+=site.right.size()*sizeof(T);
                             cached_sites_.insert_or_assign(atom,std::move(site));
                             left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
@@ -543,7 +543,8 @@ private:
                         }
 #if DDLA_HAS_GPU
                     // Upload held sites to device once (keyed by (atom, version)) and
-                    // release the redundant host panels immediately after recording peak.
+                    // release the redundant host panels while retaining their logical
+                    // CLeft ledger charge until the site is evicted.
                     if (blas_->uses_gpu()) {
                         for (int a:held) {
                             auto& site=cached_sites_.at(a);
@@ -553,10 +554,8 @@ private:
                             else
                                 blas_->upload_left(site.coeff_key(),site.left.data(),site.left.size());
                             site.on_device=true;
-                            cached_left_bytes_-=site.left.size()*sizeof(T);
                             std::vector<T>().swap(site.left);
                         }
-                        left_charge_.set(ChiBuffer::CLeft,cached_left_bytes_);
                     }
 #endif
                     cached_c_store_=&cs_store;
@@ -1012,6 +1011,10 @@ private:
 #else
         return 0;
 #endif
+    }
+    static std::size_t site_left_bytes(const periodic_detail::ChiSite<T>& site) noexcept {
+        return !site.left.empty() ? site.left.size()*sizeof(T)
+                                  : (site.on_device ? site.panel_size()*sizeof(T) : 0);
     }
     void clear_site_cache() {
         cached_left_bytes_=cached_right_bytes_=0;
