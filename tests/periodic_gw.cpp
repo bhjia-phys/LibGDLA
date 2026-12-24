@@ -1928,7 +1928,8 @@ void check_three_atom_real_folding(int rank,int ranks,bool gpu) {
                 const auto m=three_aux.at(a), n=three_aux.at(b);
                 RI::Tensor<double> t({m,n});
                 for (std::size_t i=0;i<m;++i) for (std::size_t j=0;j<n;++j) {
-                    const std::size_t ci=flip ? j : i, cj=flip ? i : j;
+                    const std::size_t ci=(rev==k) ? std::min(i,j) : (flip ? j : i);
+                    const std::size_t cj=(rev==k) ? std::max(i,j) : (flip ? i : j);
                     const int seed=(canon[0]*7+canon[1]*13+(canon[2]+4)*5+(canon[3]+4)*11+int(ci*17+cj*19))%29;
                     t.ptr()[i*n+j]=scale*double(seed-14)/31.;
                 }
