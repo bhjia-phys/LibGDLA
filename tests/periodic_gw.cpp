@@ -1970,10 +1970,10 @@ void check_three_atom_real_folding(int rank,int ranks,bool gpu) {
         gw.cal_Sigmas({"","","m"}); paired[1]=gw.Sigmas;
     }
 #if DDLA_HAS_GPU
-    if (gpu && gw.uses_compact_gpu() && ranks>1) {
+    if (gpu && gw.uses_compact_gpu() && gw.compact_profile().row_policy && ranks>1) {
         unsigned long long folded=gw.compact_profile().folded_w;
         MPI_Allreduce(MPI_IN_PLACE,&folded,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
-        if (!folded) throw std::runtime_error("Expected real W halo transpose folding on multi-rank GPU");
+        if (!folded) throw std::runtime_error("Expected real W halo transpose folding on multi-rank row GPU");
     }
 #endif
     std::array<Input<double>,2> ref;
