@@ -1291,7 +1291,6 @@ private:
     std::vector<Slice> left_,right_,pairs_,shared_;
     bool row_waves_=false;
     bool stream_both_=false;
-    bool right_two_signs_=false;
     // The dense planner budgets both signs of one complete row per rank.
     // Each wave gives every rank at most one row, and every row is in one
     // wave (gw_row_waves), so the waves are disjoint in the first atom of
@@ -1524,7 +1523,7 @@ private:
                 auto& b=batches[{u,v,p,s,j}];
                 if (!b.cap) {
                     const std::size_t per_term=std::size_t(count({s,j,u}))+2*std::size_t(count({p,s}));
-                    b.cap=std::clamp<std::size_t>((192u<<20)/sizeof(T)/std::max<std::size_t>(1,per_term),1,max_jobs);
+                    b.cap=std::clamp<std::size_t>((48u<<20)/sizeof(T)/std::max<std::size_t>(1,per_term),1,max_jobs);
                 }
                 b.groups[k].push_back(ptr);
                 if (++b.jobs==b.cap) flush_batch(b);
@@ -1539,7 +1538,7 @@ private:
                 auto& b=batches[{u,v,p,s,j}];
                 if (!b.cap) {
                     const std::size_t per_term=std::size_t(count({s,j,u}))+2*std::size_t(count({p,s}));
-                    b.cap=std::clamp<std::size_t>((192u<<20)/sizeof(T)/std::max<std::size_t>(1,per_term),1,max_jobs);
+                    b.cap=std::clamp<std::size_t>((48u<<20)/sizeof(T)/std::max<std::size_t>(1,per_term),1,max_jobs);
                 }
                 b.groups[k].push_back(&t);
                 if (++b.jobs==b.cap) flush_batch(b);
@@ -1794,12 +1793,11 @@ public:
         verdict.agree();
         const char* shared_setting=std::getenv("LIBGDLA_GW_SHARED_SLICES");
         int shared=!(shared_setting && std::string_view(shared_setting)=="0");
-        int right_two=paired && right_.empty() && fits_locally(Right,true);
-        std::array<int,2> plan_flags{paired && close22_.empty() ? shared : 0, right_two};
-        MPI_Allreduce(MPI_IN_PLACE,plan_flags.data(),2,MPI_INT,MPI_MIN,comm_);
+        if (paired && close22_.empty())
+            MPI_Allreduce(MPI_IN_PLACE,&shared,1,MPI_INT,MPI_MIN,comm_);
+        else shared=0;
         // Remote Close22 must return its partial sums before Close21.
-        stream_both_=plan_flags[0]!=0 && close22_.empty();
-        right_two_signs_=plan_flags[1]!=0;
+        stream_both_=shared!=0 && close22_.empty();
         // All ranks have the same global cuts. Agree on the bounds once
         // per plan, including ranks with no local producer or consumer.
         for (std::size_t i=0;i<peaks.size();) {
@@ -2092,7 +2090,7 @@ public:
                                     b=open.emplace(open.end());
                                     const std::size_t per_term=std::max<std::size_t>(1,p*j*v);
                                     b->cap=limit_>=256
-                                        ? std::clamp<std::size_t>((128u<<20)/sizeof(T)/per_term,1,max_cap)
+                                        ? std::clamp<std::size_t>((48u<<20)/sizeof(T)/per_term,1,max_cap)
                                         : max_cap;
                                 }
                                 b->terms.push_back(t);
@@ -2125,7 +2123,7 @@ public:
                     const auto wide_cap=limit_>=256
                         ? std::max<std::size_t>(limit_,s==Stage::Close11 ? 2048 : 1024)
                         : base_cap;
-                    const std::size_t slot_scratch_words=(96u<<20)/sizeof(T);
+                    const std::size_t slot_scratch_words=(48u<<20)/sizeof(T);
                     auto run_groups=[&](const std::map<Key,std::vector<const Term*>>& grp,
                                         std::size_t n_jobs,bool wc_first) {
                         if (!n_jobs) return;
@@ -2429,38 +2427,15 @@ public:
                 // both signs in their original per-output order, releasing
                 // both X fields before allocating any right-hand products.
                 if (reuse_x && !each_slice) finish_left(nullptr);
-                if (reuse_x && right_two_signs_) {
-                    // Both signs of Right X fit simultaneously: run both RightCG
-                    // in layout 0, then both Close12 in layout 2 (cuts 2 arrange() calls).
-                    stage(Stage::RightCG,false,nullptr);
-                    auto rx=std::move(intermediate),rxh=std::move(halo);
-                    stage(Stage::RightCG,true,nullptr);
-                    sigma_.swap(other_sigma);
-                    stage(Stage::Close12,true,nullptr);
-                    sigma_.swap(other_sigma);
-                    verdict.run([&] {
-                        engine_.release_work();
-                        intermediate=std::move(rx);
-                        halo=std::move(rxh);
-                    });
-                    agree();
-                    stage(Stage::Close12,false,nullptr);
+                for (bool second:{false,true}) {
+                    if (second) sigma_.swap(other_sigma);
+                    single_sign(second);
+                    if (second) sigma_.swap(other_sigma);
                     verdict.run([&] {
                         intermediate.reset();
                         halo.reset();
                         engine_.release_work();
                     });
-                } else {
-                    for (bool second:{false,true}) {
-                        if (second) sigma_.swap(other_sigma);
-                        single_sign(second);
-                        if (second) sigma_.swap(other_sigma);
-                        verdict.run([&] {
-                            intermediate.reset();
-                            halo.reset();
-                            engine_.release_work();
-                        });
-                    }
                 }
             }
             slices(pairs_,[&](const Slice* slice,bool last) {

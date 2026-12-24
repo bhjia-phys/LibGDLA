@@ -50,14 +50,14 @@ template<class T> class ChiProducts {
         PinnedHostBuffer<double> real_stage;
         // Packed C on the device: the left panel of every site, keyed by
         // (atom, version) so host copies can be released, and an LRU cache of
-        // right layouts up to 512 MiB.
+        // right layouts up to 256 MiB.
         std::map<ChiCoeffKey,ddla::vector<T>> coefficients;
         std::map<ChiCoeffKey,ddla::vector<double>> real_coefficients;
         std::map<ChiCoeffKey,RightEntry> site_rights;
         ChiCharge scratch_charge,coefficient_charge,right_charge;
         std::size_t coefficient_bytes=0,right_bytes=0;
         std::uint64_t right_clock=0;
-        static constexpr std::size_t max_right_cache_bytes=512u<<20;
+        static constexpr std::size_t max_right_cache_bytes=256u<<20;
         explicit Device(detail::GPU_Backend::Queue handle)
             : queue(handle),right(handle),result(handle),upload_stage(handle),real_stage(handle) {}
     };
