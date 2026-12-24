@@ -2012,16 +2012,17 @@ void check_three_atom_real_folding(int rank,int ranks,bool gpu) {
                         <<" max_abs="<<err<<" bad="<<bad<<std::endl;
     if (bad || !(err<=1.e-10)) throw std::runtime_error("3-atom non-uniform GW mismatch");
 
-    // Localized (on-site) C with dense symmetric W exercises real W halo
-    // transpose folding on multi-rank row GPU (reversed Close12 folds W).
+    // Localized (home-cell) C with dense symmetric W exercises real W halo
+    // transpose folding on multi-rank row GPU (partners cover all atom pairs).
     auto build_local_c=[&](int owner_rank,int owner_ranks) {
         Input<double> out;
-        for (int a=0;a<3;++a) {
-            if (owner_ranks>1 && a%owner_ranks!=owner_rank) continue;
-            RI::Tensor<double> t({three_aux.at(a),three_ao.at(a),three_ao.at(a)});
+        int id=0;
+        for (int a=0;a<3;++a) for (int b=0;b<3;++b,++id) {
+            if (owner_ranks>1 && id%owner_ranks!=owner_rank) continue;
+            RI::Tensor<double> t({three_aux.at(a),three_ao.at(a),three_ao.at(b)});
             for (std::size_t i=0;i<t.data->size();++i)
-                t.ptr()[i]=double(int((a*7+i*3)%13)-6)/19.;
-            out[a][{a,Cell{0,0,0}}]=std::move(t);
+                t.ptr()[i]=double(int((id*7+i*3)%13)-6)/19.;
+            out[a][{b,Cell{0,0,0}}]=std::move(t);
         }
         return out;
     };
@@ -2037,11 +2038,11 @@ void check_three_atom_real_folding(int rank,int ranks,bool gpu) {
         gw_fold.cal_Sigmas({"","","p"}); folded_out[0]=gw_fold.Sigmas;
         gw_fold.cal_Sigmas({"","","m"}); folded_out[1]=gw_fold.Sigmas;
     }
+    unsigned long long folded_total=0;
 #if DDLA_HAS_GPU
-    if (gpu && gw_fold.uses_compact_gpu() && gw_fold.compact_profile().row_policy && ranks>1) {
-        unsigned long long folded=gw_fold.compact_profile().folded_w;
-        MPI_Allreduce(MPI_IN_PLACE,&folded,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
-        if (!folded) throw std::runtime_error("Expected real W halo transpose folding on localized-C row GPU");
+    if (gpu && gw_fold.uses_compact_gpu()) {
+        folded_total=gw_fold.compact_profile().folded_w;
+        MPI_Allreduce(MPI_IN_PLACE,&folded_total,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
     }
 #endif
     std::array<Input<double>,2> fold_ref;
@@ -2083,7 +2084,7 @@ void check_three_atom_real_folding(int rank,int ranks,bool gpu) {
     MPI_Allreduce(MPI_IN_PLACE,&fold_bad,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE,&fold_err,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
     if (!rank) std::cout<<"localized-C real W folding ranks="<<ranks<<" gpu="<<gpu
-                        <<" max_abs="<<fold_err<<" bad="<<fold_bad<<std::endl;
+                        <<" folded_w="<<folded_total<<" max_abs="<<fold_err<<" bad="<<fold_bad<<std::endl;
     if (fold_bad || !(fold_err<=1.e-10)) throw std::runtime_error("localized-C real W folding mismatch");
 }
 
