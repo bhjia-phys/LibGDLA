@@ -458,7 +458,8 @@ private:
                 if (cached_c_store_!=&cs_store) {
 #if DDLA_HAS_GPU
                     if (cached_c_store_ && blas_->uses_gpu()) {
-                        for (auto& [cname,cin]:cs_) {
+                        for (auto& entry : cs_) {
+                            auto& cin = entry.second;
                             if (&cin.store==cached_c_store_ && cin.dropped_local) {
                                 verdict.run([&] { restore_local_from_device(cin); });
                                 verdict.agree();
