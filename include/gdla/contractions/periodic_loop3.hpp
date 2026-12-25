@@ -1570,6 +1570,19 @@ private:
         }
 #endif
         planned(out_owner.size());
+        // With the same transpose check as the output, RightCG and LeftCG
+        // agree up to the input tolerance. Remap this call after caching the
+        // independent directories. A later G can break the symmetry.
+        if (cwcg && cpu_transpose_ && can_mirror(patterns.front(), partner)) {
+            const int left = patterns.front().left_id;
+            for (auto& p : patterns) {
+                if (p.cp.topology != Topology::Close12 || left < 0) continue;
+                const auto& x = interms[left];
+                const auto& y = interms[p.right_id];
+                if (x.c_in == y.c_in && x.m_in == y.m_in && x.axis_c == y.axis_c && x.dir == y.dir)
+                    p.right_id = left;
+            }
+        }
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
                     out_host, verdict, partner, other_out, sectors.active());
         last_out_row_ = out_row;
@@ -1789,6 +1802,15 @@ private:
             return std::size_t(0);
         };
 
+        // Consecutive CWCG closures with the same X use exactly the
+        // same (X+/-, W, C) slots. Retain only immutable remote inputs
+        // and only when the complete directory fits in one exchange.
+        struct Inputs {
+            StageTransfers transfers;
+            std::array<std::map<StageTransfers::Ref, Tile>, 2> retained;
+        };
+        Inputs closures;
+        std::array<const Store*, 3> closure_ops{};
         // Consecutive walk terms often share one output owner. Each batch takes an
         // equal slice of every owner's terms, so every owner with terms left
         // computes in each batch. Each owner's terms are normally dealt
@@ -1810,8 +1832,7 @@ private:
             std::size_t batches = 0;
             std::vector<int> chunks;
             int local_chunk = 1;
-            StageTransfers transfers;
-            std::array<std::map<StageTransfers::Ref, Tile>, 2> retained;
+            Inputs local;
             verdict.run([&] {
                 streams.resize(static_cast<std::size_t>(ranks_));
                 auto it = target.owner.end();
@@ -1858,7 +1879,12 @@ private:
                 } else if (stg != Stage::Close21 && stg != Stage::Close12) {
                     for (auto& s : streams) interleave_outputs(s);
                 }
-                if (!rounds && cache_gw_host_ && batches > 1) transfers.init(ranks_, gw_cache_words_);
+                if (rounds == 1 && cpu_transpose_ && partner && ranks_ > 1 && stg == Stage::Close22) {
+                    closure_ops = ops;
+                    closures.transfers.init(ranks_, gw_cache_words_);
+                }
+                if (!rounds && cache_gw_host_ && batches > 1)
+                    local.transfers.init(ranks_, gw_cache_words_);
                 if (batches) {
                     splits.reserve(streams.size());
                     for (const auto& s : streams) splits.emplace_back(s.size(), batches);
@@ -1880,13 +1906,14 @@ private:
             }
             // Released with the stage, so it never holds another stage's tile shapes.
             ReceivePool<T> pool;
+            auto& inputs = rounds == 1 && partner && ops == closure_ops ? closures : local;
             const auto panels=rounds ? batches/rounds : 1;
             for (std::size_t b = 0; b < batches; b+=panels) {
                 // Idle buffers of an earlier exchange must not add to its budget.
                 if (rounds) pool={};
                 run_batch_cpu(stg, nop, streams, splits, panels, varying, short_panels, patterns.front().b->direct,
                               ops, op_shapes, target, target_shape,
-                              other_input, other_target, pool, transfers, retained, verdict);
+                              other_input, other_target, pool, inputs.transfers, inputs.retained, verdict);
             }
         };
 
@@ -1950,6 +1977,10 @@ private:
         auto release_interm = [&](int id) {
             if (id < 0) return;
             if (--remaining_uses[id] == 0) {
+                if (closure_ops[0] == interm_stores[id].get()) {
+                    closures = {};
+                    closure_ops = {};
+                }
                 interm_stores[id].reset();
                 if (partner) other_interms[id].clear();
             }
@@ -2128,9 +2159,16 @@ private:
                 ? pack_real_coefficients(streams[rank_],local.end(),splits[rank_].end(),get)
                 : RealCoefficients{};
             for (std::size_t panel=0;panel<panels;++panel) {
-                const auto begin=local.end(),end=local.advance();
-                compute_panel_cpu(stage,nop,streams[rank_],begin,end,result,out_shape,
-                                  other_target,direct,real_c,short_panels,get);
+                auto begin=local.end();
+                const auto end=local.advance();
+                while (begin<end) {
+                    const auto next=cpu_transpose_ && other_target && default_panel_ &&
+                                    cache_gw_host_ && operands(stage).reuse==Reuse::WX
+                        ? wx_panel_end<T>(stage,streams[rank_],begin,end,get) : end;
+                    compute_panel_cpu(stage,nop,streams[rank_],begin,next,result,out_shape,
+                                      other_target,direct,real_c,short_panels,get);
+                    begin=next;
+                }
             }
             for (auto& sign : received)
                 for (auto& [ref, tile] : sign) pool.release(std::move(tile.data));
@@ -2168,10 +2206,13 @@ private:
         const bool split = false;
 #endif
         const bool reverse = stage == Stage::Close12;
+        // After transpose reduction a panel can have fewer outputs than
+        // workers while still sharing W*X across several of those outputs.
+        const bool share_wx = split || (cpu_transpose_ && other_target);
         const auto wx = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
-                                           cache_gw_host_ && split && tasks.size() > 1);
+                                           cache_gw_host_ && share_wx && tasks.size() > 1);
         std::exception_ptr worker_error;
-        #pragma omp parallel if(split)
+        #pragma omp parallel if(split || !wx.empty())
         {
             ProductScratch<T> scratch, other_scratch;
             #pragma omp for schedule(dynamic)

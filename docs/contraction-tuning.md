@@ -512,6 +512,25 @@ Self-mirrors are evaluated directly. `restored_sigma_blocks()` reports
 the global count per sign. Check numerical agreement and timings on
 representative inputs before enabling this option in production.
 
+Under the same transpose check, Close12 can read the LeftCG result
+for each sign instead of building RightCG. This requires the same C,
+G, coefficient axis and intermediate keys with identical owners. Each
+call checks the current fields, even when it reuses a cached schedule.
+Reversing the contraction can change rounding.
+
+With the option enabled, Close22, Close21 and Close12 can also retain
+remote X, W and C blocks across consecutive stages when the operands
+are identical and the full stage fits the exchange limits above. The
+same per-peer cache budget covers both signs. If a transpose check
+fails, Close22 and Close21 can still share inputs, but Close12 uses its
+own intermediate. No blocks are retained across calls.
+
+Close21 and Close12 can share a packed W·X product even when fewer
+outputs remain than OpenMP threads. With the default panel width, the
+paired transpose path subdivides a panel at W boundaries to keep the
+packed products for both signs within 32 MiB. A single W above this
+limit uses the worker-local fallback.
+
 #### CPU single-density exchange
 
 A call with one density, such as `cal_Sigmas()` for exchange, uses the
